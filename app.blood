@@ -1,0 +1,526 @@
+/// App state and everything that changes it: results from the server and user actions.
+///
+/// Nothing here does I/O. Work for the outside world is queued in `State.outbox` (and the small
+/// request flags below it); `main.blood` carries it out between frames.
+namespace homelab
+
+pub const SECOND: u64 = 1000000000
+
+@derive(Copy, Eq)
+pub enum Page { Overview, Services, Logs, Alerts, Terminal, NixOS }
+
+/// In sidebar and shortcut order.
+pub const PAGES: [Page; 6] = [.Overview, .Services, .Logs, .Alerts, .Terminal, .NixOS]
+
+pub fn Page.title(p: Page) -> str {
+    match p {
+        .Overview => "Overview"
+        .Services => "Services"
+        .Logs => "Logs"
+        .Alerts => "Alerts"
+        .Terminal => "Terminal"
+        .NixOS => "NixOS"
+    }
+}
+
+@derive(Eq)
+pub enum Modal {
+    Power
+    RemoveContainer(str)
+    AddContainer
+    ApplyNix
+}
+
+@derive(Copy, Eq)
+pub enum Power { Reboot, Shutdown }
+
+@derive(Copy, Eq)
+pub enum Verb { Start, Stop, Restart, Remove }
+
+pub fn Verb.word(v: Verb) -> str {
+    match v {
+        .Start => "start"
+        .Stop => "stop"
+        .Restart => "restart"
+        .Remove => "rm"
+    }
+}
+
+pub fn Verb.done(v: Verb) -> str {
+    match v {
+        .Start => "Started"
+        .Stop => "Stopped"
+        .Restart => "Restarted"
+        .Remove => "Removed"
+    }
+}
+
+pub struct Toast {
+    id: u64
+    title: str
+    detail: str
+    ok: bool
+    at: u64
+}
+
+pub struct AlertEvent {
+    alert: Alert
+    resolved: bool
+    at: u64
+}
+
+/// One request for the outside world.
+pub enum Job {
+    /// A state-changing command; `key` marks what is busy in the UI until it finishes.
+    Action { key: str, label: str, cmd: str, timeout_s: u64 }
+    Logs { seq: u64, src: LogSource, level: u64 }
+    Nix { seq: u64 }
+    /// Poll now; `inventory` also refreshes services and containers.
+    Refresh { inventory: bool }
+    /// A macOS notification banner.
+    Notify { title: str, body: str }
+    /// An SSH session in kitty or Terminal.app.
+    ExternalTerminal
+}
+
+@derive(Copy, Eq)
+pub enum FormField { Name, Image, Ports, Volumes, Env }
+
+pub struct State {
+    host: str
+    page: Page = .Overview
+    dark: bool = true
+    sidebar_open: bool = true
+    sidebar_w: f32 = 220.0
+    /// Sidebar width when the current drag of its edge began.
+    sidebar_from: f32 = 220.0
+    window_open: bool = true
+    win_w: f32 = 1120.0
+    win_h: f32 = 760.0
+    /// kitty.app is installed.
+    kitty: bool = false
+    /// Monotonic and Unix clocks, refreshed every turn.
+    now: u64 = 0
+    wall: i64 = 0
+    tz_offset: i64 = 0
+
+    // Connection and metrics.
+    metrics: Metrics = Metrics {}
+    /// None until the first poll answers.
+    online: Option<bool> = .None
+    failures: u64 = 0
+    last_error: Option<str> = .None
+    last_ok: Option<u64> = .None
+    power: Option<Power> = .None
+    /// The hovered chart and sample.
+    hover: Option<(u64, u64)> = .None
+
+    // Services.
+    inventory: Option<Inventory> = .None
+    inventory_error: Option<str> = .None
+    /// Units the user acted on, kept visible after they stop.
+    touched: Set<str> = Set.new()
+    show_all: bool = false
+    filter: str = ""
+    busy: Set<str> = Set.new()
+    form: NewContainer = NewContainer {}
+    form_error: Option<str> = .None
+
+    // Logs.
+    log_src: LogSource = .System
+    log_level: u64 = 0
+    log_lines: Vec<LogLine> = []
+    log_loading: bool = false
+    log_error: Option<str> = .None
+    log_seq: u64 = 0
+    log_follow: bool = false
+    log_picker: bool = false
+
+    // Alerts.
+    alerts: Vec<Alert> = []
+    alert_log: Vec<AlertEvent> = []
+    alerts_primed: bool = false
+
+    // Terminal.
+    term: Option<vt.Terminal> = .None
+    term_alive: bool = false
+    term_error: Option<str> = .None
+    term_focused: bool = false
+    /// Rows and columns that fit the terminal's area, and one cell's measured width.
+    term_rows: u64 = 30
+    term_cols: u64 = 100
+    cell_w: f32 = 7.8
+    /// Wheel travel not yet turned into whole lines.
+    term_wheel: f32 = 0.0
+
+    // NixOS.
+    nix: Option<NixInfo> = .None
+    nix_error: Option<str> = .None
+    nix_loading: bool = false
+    nix_seq: u64 = 0
+    /// An apply was started here; announce how it ends.
+    nix_applying: bool = false
+
+    modal: Option<Modal> = .None
+    toasts: Vec<Toast> = []
+    toast_seq: u64 = 0
+
+    // Requests that `main.blood` carries out between frames.
+    outbox: Vec<Job> = []
+    term_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    want_term: bool = false
+    want_reconnect: bool = false
+    want_paste: bool = false
+    want_copy: Option<str> = .None
+    want_theme: bool = false
+    want_activate: bool = false
+    quit: bool = false
+    /// Descriptors that wake the window loop.
+    watch: Vec<i32> = []
+    want_term_focus: bool = false
+    /// Scroll the logs or the NixOS output to its newest line.
+    want_bottom: bool = false
+}
+
+// ---------------------------------------------------------------- from the background
+
+pub fn State.on_sample(mut s: State, move res: Result<Sample, str>, at: u64) {
+    s.now = std.num.max<u64>(s.now, at)
+    match move res {
+        .Ok(x) => {
+            // Back after a restart, or switched on again: the uptime counter restarted.
+            if s.power.is_some() && x.uptime_s < 600.0 {
+                s.power = .None
+                s.toast(true, "Server is back", "${x.host} started again")
+            }
+            s.metrics.add(move x, at)
+            s.online = .Some(true)
+            s.failures = 0
+            s.last_error = .None
+            s.last_ok = .Some(at)
+        }
+        .Err(e) => {
+            s.failures += 1
+            s.last_error = .Some(move e)
+            if s.failures >= OFFLINE_AFTER || s.online.is_none() { s.online = .Some(false) }
+        }
+    }
+    s.reevaluate()
+    s.prune_toasts()
+    if s.log_follow && s.page == .Logs && !s.log_loading { s.fetch_logs() }
+    if (s.page == .NixOS || s.nix_running() || s.nix_applying) && !s.nix_loading && s.is_online() { s.fetch_nix() }
+}
+
+pub fn State.is_online(s: State) -> bool { s.online == .Some(true) }
+
+pub fn State.nix_running(s: State) -> bool { if s.nix is .Some(n) { n.running() } else { false } }
+
+fn has_unit(units: Vec<Unit>, name: str) -> bool {
+    for u in units {
+        if u.name == name { return true }
+    }
+    false
+}
+
+pub fn State.on_inventory(mut s: State, move res: Result<Inventory, str>) {
+    match move res {
+        .Ok(inv) => {
+            // Keep units the user stopped visible, so they can start them again.
+            if s.inventory is .Some(old) {
+                for u in old.units {
+                    if s.touched.contains(u.name) && !has_unit(inv.units, u.name) {
+                        inv.units.push(Unit { active: "inactive", sub: "dead", ..u.clone() })
+                    }
+                }
+                inv.units.sort_by { a, b => std.text.cmp(a.name, b.name) }
+            }
+            s.inventory = .Some(move inv)
+            s.inventory_error = .None
+        }
+        .Err(e) => s.inventory_error = .Some(move e)
+    }
+    s.reevaluate()
+}
+
+pub fn State.on_action_done(mut s: State, key: str, label: str, move res: Result<str, str>) {
+    let _ = s.busy.remove(key)
+    if key == "nixos" {
+        match move res {
+            .Ok(_) => s.fetch_nix()
+            .Err(e) => {
+                s.nix_applying = false
+                s.toast(false, "Couldn't start the NixOS upgrade", e)
+            }
+        }
+        return
+    }
+    let power = key.starts_with("power:")
+    match move res {
+        .Ok(_) => s.toast(true, label, "")
+        .Err(e) => {
+            // The connection drops as the server goes down: that's the command working.
+            if power && (e.contains("closed") || e.contains("255") || e.contains("timed out")) {
+                s.toast(true, label, "")
+                return
+            }
+            if power { s.power = .None }
+            if key == "add" {
+                s.form_error = .Some(e.clone())
+                s.modal = .Some(.AddContainer)
+            }
+            s.toast(false, "$label failed", e)
+        }
+    }
+}
+
+pub fn State.on_logs(mut s: State, seq: u64, move res: Result<Vec<LogLine>, str>) {
+    if seq != s.log_seq { return }
+    s.log_loading = false
+    match move res {
+        .Ok(lines) => {
+            s.log_lines = move lines
+            s.log_error = .None
+            s.want_bottom = true
+        }
+        .Err(e) => s.log_error = .Some(move e)
+    }
+}
+
+pub fn State.on_nix(mut s: State, seq: u64, move res: Result<NixInfo, str>) {
+    if seq != s.nix_seq { return }
+    s.nix_loading = false
+    match move res {
+        .Ok(n) => {
+            if s.nix_applying && !n.running() && s.nix_started_after(n.started) {
+                s.nix_applying = false
+                if n.failed() {
+                    s.toast(false, "NixOS upgrade failed", "See the output on the NixOS page.")
+                    s.notify("NixOS upgrade failed", "See the output on the NixOS page.")
+                } else {
+                    s.toast(true, "NixOS switched to generation ${n.generation}", "")
+                    s.notify("NixOS config applied", "Generation ${n.generation}")
+                }
+            }
+            s.want_bottom = true
+            s.nix = .Some(move n)
+            s.nix_error = .None
+        }
+        .Err(e) => s.nix_error = .Some(move e)
+    }
+}
+
+/// Whether a run that started at Unix time `t` is the one started from here.
+fn State.nix_started_after(s: State, t: Option<i64>) -> bool {
+    let .Some(at) = t else { return false }
+    let .Some(n) = s.nix else { return at > 0 }
+    at > (n.started ?? 0) || n.running()
+}
+
+pub fn State.notify(mut s: State, title: str, body: str) {
+    s.outbox.push(.Notify { title: title.clone(), body: body.clone() })
+}
+
+pub fn State.fetch_nix(mut s: State) {
+    s.nix_seq += 1
+    s.nix_loading = true
+    let seq = s.nix_seq
+    s.outbox.push(.Nix { seq })
+}
+
+pub fn State.apply_nix(mut s: State) {
+    s.modal = .None
+    if s.nix_running() { return }
+    s.nix_applying = true
+    s.run("nixos", "NixOS upgrade started", NIXOS_APPLY, 20)
+}
+
+fn State.reevaluate(mut s: State) {
+    // While a reboot or shutdown is under way, being unreachable is expected.
+    let failures: u64 = if s.power.is_some() { 0 } else { s.failures }
+    let next = evaluate(s.metrics.last, s.metrics.mem_now(), s.inventory, failures)
+    for a in next {
+        let known = false
+        for o in s.alerts { if o.id == a.id { known = true } }
+        if known { continue }
+        // Alerts already true at launch are shown, not announced.
+        if s.alerts_primed { s.outbox.push(.Notify { title: a.title.clone(), body: a.detail.clone() }) }
+        s.alert_log.push(AlertEvent { alert: a.clone(), resolved: false, at: s.now })
+    }
+    for o in s.alerts {
+        let still = false
+        for a in next { if a.id == o.id { still = true } }
+        if !still { s.alert_log.push(AlertEvent { alert: o.clone(), resolved: true, at: s.now }) }
+    }
+    if s.alert_log.len() > 200 { s.alert_log = s.alert_log.slice(s.alert_log.len() - 200, s.alert_log.len()) }
+    s.alerts = move next
+    if s.metrics.last.is_some() || s.failures >= OFFLINE_AFTER { s.alerts_primed = true }
+}
+
+// ---------------------------------------------------------------- user actions
+
+pub fn State.toast(mut s: State, ok: bool, title: str, detail: str) {
+    s.toast_seq += 1
+    s.toasts.push(Toast { id: s.toast_seq, title: title.clone(), detail: detail.clone(), ok, at: s.now })
+    if s.toasts.len() > 3 { s.toasts = s.toasts.slice(1, s.toasts.len()) }
+}
+
+pub fn State.dismiss_toast(mut s: State, id: u64) {
+    let keep: Vec<Toast> = []
+    for t in s.toasts { if t.id != id { keep.push(t.clone()) } }
+    s.toasts = move keep
+}
+
+pub fn State.prune_toasts(mut s: State) {
+    // Errors stay longer than confirmations.
+    let keep: Vec<Toast> = []
+    for t in s.toasts {
+        let life: u64 = if t.ok { 5 } else { 12 }
+        if monus(s.now, t.at) < life * SECOND { keep.push(t.clone()) }
+    }
+    s.toasts = move keep
+}
+
+pub fn State.refresh(mut s: State) {
+    s.outbox.push(.Refresh { inventory: true })
+    if s.page == .Logs { s.fetch_logs() }
+    if s.page == .NixOS { s.fetch_nix() }
+}
+
+pub fn State.go(mut s: State, page: Page) {
+    // A page that goes away sends no blur; the terminal asks for focus again when it returns.
+    if page != s.page { s.term_focused = false }
+    s.page = page
+    s.hover = .None
+    s.log_picker = false
+    if page == .Logs && s.log_lines.is_empty() && !s.log_loading { s.fetch_logs() }
+    if page == .NixOS && !s.nix_loading { s.fetch_nix() }
+    if page == .Terminal {
+        s.want_term = true
+        s.want_term_focus = true
+    }
+}
+
+fn State.run(mut s: State, key: str, label: str, cmd: str, timeout_s: u64) {
+    if s.busy.contains(key) { return }
+    let _ = s.busy.insert(key.clone())
+    s.outbox.push(.Action { key: key.clone(), label: label.clone(), cmd: cmd.clone(), timeout_s })
+}
+
+pub fn State.unit_action(mut s: State, unit: str, verb: Verb) {
+    let .Ok(name) = safe_name(unit) else { return }
+    let _ = s.touched.insert(name.clone())
+    let short = strip_suffix(name, ".service")
+    s.run("unit:$name", "${verb.done()} $short", "sudo -n systemctl ${verb.word()} ${sh_quote(name)}", 60)
+}
+
+pub fn State.container_action(mut s: State, name: str, verb: Verb) {
+    let nix_unit: Option<str> = .None
+    let found = false
+    if s.inventory is .Some(inv) {
+        for c in inv.containers {
+            if c.name == name {
+                found = true
+                nix_unit = c.nix_unit.clone()
+            }
+        }
+    }
+    if !found { return }
+    let label = "${verb.done()} $name"
+    // NixOS-declared containers belong to their systemd unit.
+    if nix_unit is .Some(unit) && verb != .Remove {
+        let .Ok(safe) = safe_name(unit) else { return }
+        let _ = s.touched.insert(unit.clone())
+        s.run("ctr:$name", label, "sudo -n systemctl ${verb.word()} ${sh_quote(safe)}", 90)
+        return
+    }
+    let .Ok(safe) = safe_name(name) else { return }
+    let word = if verb == .Remove { "rm -f" } else { verb.word() }
+    s.run("ctr:$name", label, "docker $word ${sh_quote(safe)}", 90)
+}
+
+pub fn State.open_add(mut s: State) {
+    s.form = NewContainer {}
+    s.form_error = .None
+    s.modal = .Some(.AddContainer)
+}
+
+pub fn State.submit_add(mut s: State) {
+    match s.form.command() {
+        .Ok(cmd) => {
+            s.form_error = .None
+            s.modal = .None
+            // Pulling an image on a small board can take a while.
+            s.run("add", "Added ${s.form.name.trim()}", cmd, 600)
+        }
+        .Err(e) => s.form_error = .Some(e.clone())
+    }
+}
+
+pub fn State.do_power(mut s: State, p: Power) {
+    s.modal = .None
+    s.power = .Some(p)
+    match p {
+        .Reboot => s.run("power:Reboot", "Rebooting", "sudo -n systemctl reboot", 15)
+        .Shutdown => s.run("power:Shutdown", "Shutting down", "sudo -n systemctl poweroff", 15)
+    }
+}
+
+pub fn State.show_logs(mut s: State, move src: LogSource) {
+    s.log_src = move src
+    s.log_lines = []
+    s.log_picker = false
+    s.page = .Logs
+    s.fetch_logs()
+}
+
+pub fn State.fetch_logs(mut s: State) {
+    s.log_seq += 1
+    s.log_loading = true
+    let seq = s.log_seq
+    let src = s.log_src.clone()
+    let level = s.log_level
+    s.outbox.push(.Logs { seq, src: move src, level })
+}
+
+// ---------------------------------------------------------------- derived
+
+pub fn State.name(s: State) -> str { if s.metrics.last is .Some(m) { m.host.clone() } else { s.host.clone() } }
+
+pub fn State.status_text(s: State) -> str {
+    if s.power is .Some(p) { return if p == .Reboot { "Rebooting…" } else { "Shut down" } }
+    let .Some(on) = s.online else { return "Connecting…" }
+    if !on { return "Offline" }
+    if s.metrics.last is .Some(m) { "Online · up ${fmt_uptime(m.uptime_s)}" } else { "Online" }
+}
+
+pub fn State.worst_alert(s: State) -> Option<Severity> {
+    if s.alerts.is_empty() { return .None }
+    for a in s.alerts { if a.severity == .Critical { return .Some(.Critical) } }
+    .Some(.Warning)
+}
+
+/// What the Services page shows by default: running containers and long-running app services.
+pub fn State.running_count(s: State) -> Option<u64> {
+    let .Some(inv) = s.inventory else { return .None }
+    let n: u64 = 0
+    for c in inv.containers { if c.is_running() { n += 1 } }
+    for u in inv.units {
+        if u.is_long_running() && !is_system_unit(u.name) && !inv.owns_unit(u.name) { n += 1 }
+    }
+    .Some(n)
+}
+
+/// Every log source on offer. A source picked from the services page may be a plumbing unit
+/// that the list leaves out; it is added at the end.
+pub fn State.log_sources(s: State) -> Vec<LogSource> {
+    let out: Vec<LogSource> = [.System]
+    if s.inventory is .Some(inv) {
+        for c in inv.containers { out.push(.Container(c.name.clone())) }
+        for u in inv.units {
+            if !is_system_unit(u.name) || u.is_failed() { out.push(.Unit(u.name.clone())) }
+        }
+    }
+    for x in out { if x == s.log_src { return out } }
+    out.push(s.log_src.clone())
+    out
+}

@@ -1,0 +1,167 @@
+/// Drives the real window layout with clicks, keys and the wheel, without a screen.
+namespace homelab
+
+priv fn paint(s: State, mut v: ui.View<Msg>) { draw(s, mut v) }
+
+priv fn react(mut s: State, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let sink = move c
+    update(mut s, move m, mut sink)
+    sink
+}
+
+priv struct Rig { sh: ui.Window, w: ui.Scene<Msg>, s: State }
+
+priv fn rig(scene: str) -> Rig {
+    let s = State { host: "pi" }
+    s.fit_term()
+    assert load_scene(mut s, scene)
+    let w = ui.Scene.open<Msg>(4096, s.win_w, s.win_h)
+    w.prefer(.Instant)
+    let g = Rig { sh: ui.Window.headless(.Dark), w: move w, s: move s }
+    g.step()
+    g
+}
+
+priv fn Rig.step(mut g: Rig) { for _ in 0..3 { let _ = g.w.step_with(g.s, mut g.sh, ui.OutlineText {}, paint) } }
+
+priv fn Rig.send(mut g: Rig, ev: ui.Input) {
+    g.w.input_with(mut g.s, ev, paint, react)
+    g.step()
+}
+
+priv fn Rig.click(mut g: Rig, id: ui.Id) {
+    let .Some(r) = g.w.rect_of(id) else {
+        assert false
+        return
+    }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    g.send(.Move { x, y })
+    g.send(.Down { x, y })
+    g.send(.Up { x, y })
+}
+
+priv fn split() -> ui.Id { ui.key("root").child("split") }
+
+priv fn panel() -> ui.Id { split().child("frame").child("panel") }
+
+priv fn nav(name: str) -> ui.Id { split().child("nav").child("rows").child("nav-$name").child("hit") }
+
+priv fn row_tool(list: str, row: str, tool: str) -> ui.Id {
+    panel().child("page-1").child("services").child(list).child(row).child(tool).child("hit")
+}
+
+priv fn in_dialog(row: str, name: str) -> ui.Id {
+    ui.key("root").child("dialog").child("center").child("middle").child("panel").child(row).child(name)
+}
+
+test "the sidebar and shortcuts switch pages" {
+    let g = rig("overview")
+    g.click(nav("Services"))
+    assert g.s.page == .Services
+    g.send(.Key { key: .Char { ch: '4' }, mods: ui.Mods { cmd: true } })
+    assert g.s.page == .Alerts
+    g.send(.Key { key: .Char { ch: 'b' }, mods: ui.Mods { cmd: true, shift: true } })
+    assert !g.s.sidebar_open && g.w.rect_of(nav("Services")).is_none()
+}
+
+test "row buttons act on their own row" {
+    let g = rig("services")
+    g.click(row_tool("unit-list", "unit-sshd.service", "restart"))
+    assert g.s.outbox.len() == 1 && g.s.busy.contains("unit:sshd.service")
+    // Declared in NixOS: the remove button is inert.
+    g.click(row_tool("ctr-list", "ctr-jellyfin", "remove"))
+    assert g.s.modal.is_none()
+    g.click(row_tool("ctr-list", "ctr-uptime-kuma", "remove"))
+    assert g.s.modal == .Some(.RemoveContainer("uptime-kuma"))
+    // Nothing runs until the dialog confirms.
+    assert g.s.outbox.len() == 1
+    g.click(in_dialog("actions", "remove").child("hit"))
+    assert g.s.outbox.len() == 2 && g.s.modal.is_none()
+}
+
+test "power needs a confirmation, and Escape or Cancel backs out" {
+    let g = rig("overview")
+    g.click(panel().child("toolbar").child("tools").child("power").child("hit"))
+    assert g.s.modal == .Some(.Power) && g.s.outbox.is_empty()
+    g.send(.Key { key: .Escape })
+    assert g.s.modal.is_none()
+    let h = rig("power")
+    // The page under the dialog takes no clicks.
+    h.click(nav("Logs"))
+    assert h.s.page == .Overview
+    let j = rig("power")
+    j.click(in_dialog("actions", "cancel").child("hit"))
+    assert j.s.modal.is_none() && j.s.outbox.is_empty()
+}
+
+test "the filter field narrows the list" {
+    let g = rig("services")
+    g.click(panel().child("page-1").child("services").child("controls").child("filter").child("text"))
+    g.send(.Commit { text: "docker" })
+    assert g.s.filter == "docker"
+    assert g.s.shown_units().len() == 1
+}
+
+test "the add form types, and Return submits it" {
+    let g = rig("add")
+    let at = ui.key("root").child("dialog").child("center").child("middle").child("panel")
+    g.click(at.child("add-0"))
+    g.send(.Commit { text: "web" })
+    g.send(.Key { key: .Enter })
+    // The image is missing, so the form stays with a message.
+    assert g.s.form.name == "web" && g.s.form_error.is_some() && g.s.modal.is_some()
+    g.click(at.child("add-1"))
+    g.send(.Commit { text: "nginx" })
+    g.send(.Key { key: .Enter })
+    assert g.s.modal.is_none() && g.s.busy.contains("add")
+}
+
+test "the terminal takes focus, text and control keys but leaves app shortcuts" {
+    let g = rig("terminal")
+    g.s.term_focused = false
+    g.click(term_id())
+    assert g.s.term_focused
+    g.send(.Commit { text: "ls" })
+    g.send(.Key { key: .Enter })
+    g.send(.Key { key: .Char { ch: 'c' }, mods: ui.Mods { ctrl: true } })
+    g.send(.Key { key: .Tab })
+    assert std.text.from_utf8_lossy(g.s.term_out) == "ls\r\x03\t"
+    g.send(.Key { key: .Char { ch: 'v' }, mods: ui.Mods { cmd: true } })
+    assert g.s.want_paste
+    g.send(.Key { key: .Char { ch: '1' }, mods: ui.Mods { cmd: true } })
+    assert g.s.page == .Overview && !g.s.term_focused
+}
+
+test "copy takes the log lines" {
+    let g = rig("logs")
+    g.click(panel().child("logs").child("controls").child("copy").child("hit"))
+    assert (g.s.want_copy ?? "").contains("Started docker-jellyfin.service.\n")
+}
+
+test "the log source menu opens, picks and closes" {
+    let g = rig("logs")
+    g.click(panel().child("logs").child("controls").child("picker").child("hit"))
+    assert g.s.log_picker
+    let list = ui.key("root").child("menu").child("place").child("list")
+    g.click(list.index(1).child("hit"))
+    assert g.s.log_src == .Container("jellyfin") && !g.s.log_picker
+}
+
+test "hovering a chart picks a sample, and leaving clears it" {
+    let g = rig("overview")
+    let .Some(r) = g.w.rect_of(panel().child("page-0").child("overview").child("gauges").child("gauge-0").child("chart")) else { fail std.NotFound {} }
+    g.send(.Move { x: r.x + r.w - 1.0, y: r.y + 30.0 })
+    assert g.s.hover is .Some((which, i)) && which == 0 && i == g.s.metrics.cpu.len() - 1
+    g.send(.Move { x: 5.0, y: 700.0 })
+    assert g.s.hover.is_none()
+}
+
+test "chart axes and picking" {
+    assert chart_axis(.Rate, 4500000.0) == (0.0, 6000000.0, 2000000.0)
+    assert chart_axis(.Rate, 0.0).2 == 500.0
+    assert chart_pick(42.0, 42.0, 100.0, 11) == .Some(0)
+    assert chart_pick(142.0, 42.0, 100.0, 11) == .Some(10)
+    assert chart_pick(10.0, 42.0, 100.0, 11).is_none()
+    assert chart_pick(50.0, 42.0, 100.0, 1).is_none()
+}

@@ -1,0 +1,309 @@
+/// The window: messages, sidebar, toolbar, the current page, dialogs and toasts.
+namespace homelab
+
+pub enum Msg {
+    Go(Page)
+    Refresh
+    ToggleSidebar
+    SidebarDrag { start: bool, dx: f32 }
+    Resized(ui.WindowInfo)
+    CloseWindow
+    /// Something outside may have changed: a timer, a pipe or the menu bar.
+    Wake
+    FocusTerm
+    Hover(Option<(u64, u64)>)
+
+    Filter(str)
+    ShowAll(bool)
+    UnitDo { name: str, verb: Verb }
+    ContainerDo { name: str, verb: Verb }
+    ShowLogs(LogSource)
+
+    LogLevel(u64)
+    LogFollow
+    CopyLogs
+    CopyNix
+    LogReload
+    LogPicker(bool)
+
+    TermKey { key: ui.KeyIn, mods: ui.Mods }
+    TermText(str)
+    TermPaste
+    TermWheel(f32)
+    TermFocus(bool)
+    TermPress
+    Reconnect
+    ExternalTerminal
+
+    Ask(Modal)
+    CloseModal
+    DoPower(Power)
+    OpenAdd
+    Form { field: FormField, text: str }
+    SubmitAdd
+    ApplyNix
+    DismissToast(u64)
+}
+
+pub const TOOLBAR_H: f32 = 48.0
+const INSET: f32 = 8.0
+const PAD: f32 = 20.0
+const SIDEBAR_MIN: f32 = 180.0
+const SIDEBAR_MAX: f32 = 340.0
+
+pub fn term_id() -> ui.Id { ui.key("root").child("split").child("frame").child("panel").child("terminal").child("screen") }
+
+pub fn log_scroll_id() -> ui.Id { ui.key("root").child("split").child("frame").child("panel").child("logs").child("lines") }
+
+pub fn nix_scroll_id() -> ui.Id { ui.key("root").child("split").child("frame").child("panel").child("page-5").child("nixos").child("output") }
+
+/// Everything the pointer and keyboard can do. No I/O happens here: see `State.outbox`.
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Go(p) => s.go(p)
+        .Refresh => s.refresh()
+        .ToggleSidebar => {
+            s.sidebar_open = !s.sidebar_open
+            s.fit_term()
+        }
+        .SidebarDrag { start, dx } => {
+            if start { s.sidebar_from = s.sidebar_w }
+            s.sidebar_w = clamp_f32(s.sidebar_from + dx, SIDEBAR_MIN, SIDEBAR_MAX)
+            s.fit_term()
+        }
+        .Resized(info) => {
+            s.win_w = info.w
+            s.win_h = info.h
+            s.fit_term()
+        }
+        .CloseWindow => s.window_open = false
+        .Wake => {}
+        .FocusTerm => cmds.focus(term_id())
+        .Hover(h) => s.hover = h
+
+        .Filter(text) => s.filter = move text
+        .ShowAll(on) => s.show_all = on
+        .UnitDo { name, verb } => s.unit_action(name, verb)
+        .ContainerDo { name, verb } => {
+            s.modal = .None
+            s.container_action(name, verb)
+        }
+        .ShowLogs(src) => s.show_logs(move src)
+
+        .LogLevel(n) => {
+            s.log_level = n
+            s.fetch_logs()
+        }
+        .LogFollow => {
+            s.log_follow = !s.log_follow
+            if s.log_follow { s.fetch_logs() }
+        }
+        .LogReload => s.fetch_logs()
+        .CopyLogs => s.want_copy = .Some(s.log_text())
+        .CopyNix => if s.nix is .Some(n) { s.want_copy = .Some(lines_text(n.log)) }
+        .LogPicker(open) => s.log_picker = open
+
+        .TermKey { key, mods } => s.on_term_key(key, mods)
+        .TermText(text) => s.on_term_text(text)
+        .TermPaste => s.want_paste = true
+        .TermWheel(dy) => s.on_term_wheel(dy)
+        .TermFocus(on) => s.term_focused = on
+        .TermPress => s.want_term = true
+        .Reconnect => {
+            s.want_reconnect = true
+            s.want_term_focus = true
+        }
+        .ExternalTerminal => s.outbox.push(.ExternalTerminal)
+
+        .Ask(m) => s.modal = .Some(move m)
+        .CloseModal => s.modal = .None
+        .DoPower(p) => s.do_power(p)
+        .OpenAdd => {
+            s.open_add()
+            cmds.focus(ui.key("root").child("dialog").child("center").child("middle").child("panel").child("add-0"))
+        }
+        .Form { field, text } => match field {
+            .Name => s.form.name = move text
+            .Image => s.form.image = move text
+            .Ports => s.form.ports = move text
+            .Volumes => s.form.volumes = move text
+            .Env => s.form.env = move text
+        }
+        .SubmitAdd => s.submit_add()
+        .ApplyNix => s.apply_nix()
+        .DismissToast(id) => s.dismiss_toast(id)
+    }
+}
+
+// ---------------------------------------------------------------- geometry
+
+fn State.nav_w(s: State) -> f32 { if s.sidebar_open { s.sidebar_w } else { 0.0 } }
+
+fn State.panel_x(s: State) -> f32 { if s.sidebar_open { s.sidebar_w } else { INSET } }
+
+/// Width of a page's content, inside its padding.
+fn State.content_w(s: State) -> f32 { std.num.max<f32>(s.win_w - s.panel_x() - INSET - 2.0 * PAD, 200.0) }
+
+fn State.panel_h(s: State) -> f32 { std.num.max<f32>(s.win_h - 2.0 * INSET, 200.0) }
+
+/// Sizes the terminal to the page area under its button row.
+fn State.fit_term(mut s: State) { s.term_layout(s.content_w(), s.panel_h() - TOOLBAR_H - 28.0 - 10.0 - PAD) }
+
+// ---------------------------------------------------------------- frame
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let k = s.look()
+    let base = v.style(ui.Style { bg: .Some(ink(k.bg)) })
+    v.stack("root", ui.Box { style: base, w: .Fill, h: .Fill }) { mut v =>
+        shortcuts(mut v)
+        v.row("split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if s.sidebar_open { sidebar(mut v, s, k) } else { v.spacer("edge", .Fixed { pt: INSET }, .Fill) }
+            let st = v.style(ui.Style { bg: .Some(ink(k.panel)), border_w: 1.0, border: .Some(ink(k.border)), radius: 8.0, clip_children: true })
+            let w = s.win_w - s.panel_x() - INSET
+            v.col("frame", ui.Box { w: .Fixed { pt: w }, h: .Fill, pad: ui.Insets { top: INSET, bottom: INSET } }) { mut v =>
+                v.col("panel", ui.Box { style: st, w: .Fill, h: .Fill }) { mut v =>
+                    toolbar(mut v, s, k)
+                    page(mut v, s, k)
+                }
+            }
+        }
+        if s.log_picker && s.page == .Logs { log_menu(mut v, s, k) }
+        dialogs(mut v, s, k)
+        toasts(mut v, s, k)
+    }
+}
+
+fn shortcuts(mut v: ui.View<Msg>) {
+    let cmd = ui.Mods { cmd: true }
+    for i in 0..6 { v.key(.Char { ch: '1' + i.to_u32() }, cmd, .Go(PAGES[i])) }
+    v.key(.Char { ch: 'r' }, cmd, .Refresh)
+    v.key(.Char { ch: 't' }, cmd, .Go(.Terminal))
+    v.key(.Char { ch: 'b' }, ui.Mods { cmd: true, shift: true }, .ToggleSidebar)
+    v.key(.Char { ch: 's' }, ui.Mods { cmd: true, ctrl: true }, .ToggleSidebar)
+}
+
+fn page(mut v: ui.View<Msg>, s: State, k: Look) {
+    // Logs and the terminal manage their own scrolling; the others scroll as a whole.
+    match s.page {
+        .Logs => logs_page(mut v, s, k)
+        .Terminal => terminal_page(mut v, s, k)
+        .Overview => scroll_page(mut v, 0) { mut v => overview_page(mut v, s, k) }
+        .Services => scroll_page(mut v, 1) { mut v => services_page(mut v, s, k) }
+        .Alerts => scroll_page(mut v, 3) { mut v => alerts_page(mut v, s, k) }
+        .NixOS => scroll_page(mut v, 5) { mut v => nixos_page(mut v, s, k) }
+    }
+}
+
+fn scroll_page(mut v: ui.View<Msg>, at: u64, body: |mut ui.View<Msg>| -> ()) {
+    v.scroll("page-$at", ui.Box { w: .Fill, h: .Fill }) { mut v => body(mut v) }
+}
+
+fn page_box() -> ui.Box { ui.Box { gap: 16.0, pad: ui.Insets { left: PAD, right: PAD, top: 4.0, bottom: PAD } } }
+
+fn State.tone(s: State) -> Tone {
+    if s.power.is_some() { return .Warn }
+    let .Some(on) = s.online else { return .Idle }
+    if !on { return .Bad }
+    match s.worst_alert() {
+        .Some(sev) => if sev == .Critical { .Bad } else { .Warn }
+        .None => .Good
+    }
+}
+
+// ---------------------------------------------------------------- sidebar and toolbar
+
+fn sidebar(mut v: ui.View<Msg>, s: State, k: Look) {
+    v.stack("nav", ui.Box { w: .Fixed { pt: s.sidebar_w }, h: .Fill }) { mut v =>
+        v.col("rows", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets { left: 8.0, right: 8.0 } }) { mut v =>
+            // The traffic lights sit at the left of this strip.
+            v.row("top", ui.Box { h: .Fixed { pt: 56.0 }, align: .Center, pad: ui.Insets { left: 74.0, top: 8.0 } }) { mut v =>
+                icon_button(mut v, "fold", k, "sidebar.left", "Sidebar (⇧⌘B)", true, .ToggleSidebar)
+            }
+            v.col("host", ui.Box { gap: 4.0, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 14.0 } }) { mut v =>
+                v.row("name", mid(8.0)) { mut v =>
+                    dot(mut v, "dot", k, s.tone())
+                    fill_line(mut v, "text", s.name(), 13.0, ui.FACE_MEDIUM, k.text)
+                }
+                fill_line(mut v, "status", s.status_text(), 12.0, ui.FACE_REGULAR, k.muted)
+            }
+            let running = if s.running_count() is .Some(n) { "$n" } else { "" }
+            let firing = if s.alerts.is_empty() { "" } else { "${s.alerts.len()}" }
+            let nix = if s.nix is .Some(n) { if n.running() { "running" } else if n.failed() { "failed" } else { "" } } else { "" }
+            nav_row(mut v, s, k, .Overview, "gauge.with.needle", "")
+            nav_row(mut v, s, k, .Services, "shippingbox", running)
+            nav_row(mut v, s, k, .Logs, "text.alignleft", "")
+            nav_row(mut v, s, k, .Alerts, "bell", firing)
+            nav_row(mut v, s, k, .Terminal, "terminal", "")
+            nav_row(mut v, s, k, .NixOS, "snowflake", nix)
+        }
+        // The right edge drags to resize.
+        v.row("edge", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            gap_x(mut v, "fill")
+            v.rect("grip", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fill })
+            v.on_drag { e =>
+                match e.kind {
+                    .Start => .Some(.SidebarDrag { start: true, dx: 0.0 })
+                    .Move | .End => .Some(.SidebarDrag { start: false, dx: e.dx })
+                    .Cancel => .None
+                }
+            }
+        }
+    }
+}
+
+fn nav_row(mut v: ui.View<Msg>, s: State, k: Look, p: Page, symbol: str, detail: str) {
+    let on = s.page == p
+    let color = if on { k.text } else { k.muted }
+    v.stack("nav-${p.title()}", ui.Box { h: .Fixed { pt: 32.0 } }) { mut v =>
+        let id = v.scope_id().child("hit")
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0), bg: .Some(ink(if on { k.nav } else { k.bg })), hover_bg: .Some(ink(k.nav)), radius: 6.0, focus_for: id
+        })
+        v.button_box("hit", p.title(), .Fill, .Fill, st, .Go(p))
+        v.row("words", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            icon(mut v, "icon", symbol, 16.0, color)
+            fill_line(mut v, "label", p.title(), 13.0, ui.FACE_REGULAR, color)
+            if !detail.is_empty() { line(mut v, "detail", detail, 12.0, ui.FACE_REGULAR, k.muted) }
+        }
+        v.decorative()
+    }
+}
+
+fn toolbar(mut v: ui.View<Msg>, s: State, k: Look) {
+    v.stack("toolbar", ui.Box { h: .Fixed { pt: TOOLBAR_H } }) { mut v =>
+        v.row("title", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => line(mut v, "text", s.page.title(), 13.0, ui.FACE_MEDIUM, k.text) }
+        v.row("tools", ui.Box { h: .Fill, gap: 4.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            if !s.sidebar_open {
+                v.spacer("lights", .Fixed { pt: 66.0 }, .Fixed { pt: 1.0 })
+                icon_button(mut v, "unfold", k, "sidebar.left", "Sidebar (⇧⌘B)", true, .ToggleSidebar)
+            }
+            gap_x(mut v, "gap")
+            icon_button(mut v, "refresh", k, "arrow.clockwise", "Refresh (⌘R)", true, .Refresh)
+            icon_button(mut v, "terminal", k, "terminal", "Terminal (⌘T)", true, .Go(.Terminal))
+            button(mut v, "power", k, .Ghost, "power", "Power", s.is_online() && s.power.is_none(), .Ask(.Power))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- toasts
+
+fn toasts(mut v: ui.View<Msg>, s: State, k: Look) {
+    if s.toasts.is_empty() { return }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets.all(PAD) })
+    v.col("toasts", ui.Box { style: layer, w: .Fill, h: .Fill, gap: 8.0, align: .End, justify: .End }) { mut v =>
+        for t in s.toasts {
+            let st = v.style(ui.Style {
+                overlay: true, bg: .Some(ink(k.hover)), border_w: 1.0, border: .Some(ink(k.border_strong)), radius: 8.0
+                pad: ui.Insets.xy(12.0, 10.0), shadow_blur: 14.0, shadow_dy: 5.0, shadow_alpha: 0.25, fade_enter: true
+            })
+            v.row("toast-${t.id}", ui.Box { style: st, w: .Fixed { pt: 340.0 }, gap: 10.0 }) { mut v =>
+                icon(mut v, "icon", if t.ok { "checkmark.circle" } else { "exclamationmark.triangle" }, 18.0, if t.ok { k.good } else { k.bad })
+                v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                    para(mut v, "title", t.title, 13.0, ui.FACE_MEDIUM, k.text)
+                    if !t.detail.is_empty() { para(mut v, "detail", t.detail, 12.0, ui.FACE_REGULAR, k.muted) }
+                }
+                icon_button(mut v, "close", k, "xmark", "Dismiss", true, .DismissToast(t.id))
+            }
+        }
+    }
+}

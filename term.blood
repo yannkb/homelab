@@ -1,0 +1,242 @@
+/// The embedded SSH terminal: `ssh -tt <host>` in a local PTY, emulated by `vt`.
+namespace homelab
+
+/// Terminal line height, font size and inner padding, in points.
+pub const TERM_LINE: f32 = 17.0
+pub const TERM_FONT: f32 = 13.0
+pub const TERM_PAD: f32 = 10.0
+
+pub const TERM_FG: u32 = 0xd7dae0
+pub const TERM_BG: u32 = 0x15171b
+
+/// xterm's 16 colours, tuned to read well on the terminal's dark background.
+const ANSI: [u32; 16] = [
+    0x1d1f24, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xc8ccd4,
+    0x5c6370, 0xf0878f, 0xb5db96, 0xf2d396, 0x86c4f5, 0xd99bec, 0x7fd1db, 0xf2f3f5,
+]
+
+fn vt_rgb(c: u32) -> vt.Rgb { vt.Rgb.new((c >> 16 & 255).to_u8(), (c >> 8 & 255).to_u8(), (c & 255).to_u8()) }
+
+fn rgb_u32(c: vt.Rgb) -> u32 { c.r.to_u32() << 16 | c.g.to_u32() << 8 | c.b.to_u32() }
+
+pub fn new_screen(rows: u64, cols: u64) -> vt.Terminal {
+    let t = vt.Terminal.new(rows, cols)
+    let p = vt.Palette.default_dark()
+    for i in 0..16 { p.base_ansi[i] = vt_rgb(ANSI[i]) }
+    p.base_fg = vt_rgb(TERM_FG)
+    p.base_bg = vt_rgb(TERM_BG)
+    t.set_palette(move p)
+    t
+}
+
+/// The colour to draw; `fallback` stands for the terminal's default.
+fn term_rgb(t: vt.Terminal, c: vt.Color, fallback: u32) -> u32 {
+    match c {
+        .Default => fallback
+        .Indexed(i) => rgb_u32(t.palette_color(.Palette(i)))
+        .Rgb { r, g, b } => rgb_u32(vt.Rgb.new(r, g, b))
+    }
+}
+
+/// Text colour of a run: reverse video, bold brightening the basic colours, and dimming.
+pub fn run_ink(t: vt.Terminal, st: vt.Style) -> u32 {
+    if st.has_attr(vt.ATTR_REVERSE) { return term_rgb(t, st.bg(), TERM_BG) }
+    let c = st.fg()
+    if st.has_attr(vt.ATTR_BOLD) && c is .Indexed(i) && i < 8 { c = .Indexed(i + 8) }
+    let ink = term_rgb(t, c, TERM_FG)
+    if !st.has_attr(vt.ATTR_DIM) { return ink }
+    // Halfway to the background, channel by channel.
+    (ink >> 1 & 0x7f7f7f) + (TERM_BG >> 1 & 0x7f7f7f)
+}
+
+/// The terminal's key for a UI key, or None for keys the app keeps (⌘ shortcuts) and for plain
+/// characters, which arrive as text.
+pub fn term_key(key: ui.KeyIn, mods: ui.Mods) -> Option<vt.KeyEvent> {
+    if mods.cmd { return .None }
+    let k: vt.Key = match key {
+        .Tab => .Tab
+        .Enter => .Enter
+        .Escape => .Escape
+        .Backspace => .Backspace
+        .Delete => .Delete
+        .Home => .Home
+        .End => .End
+        .PageUp => .PageUp
+        .PageDown => .PageDown
+        .Left => .Left
+        .Right => .Right
+        .Up => .Up
+        .Down => .Down
+        .F { n } => .F(n)
+        .Space => {
+            if !mods.ctrl { return .None }
+            .Char(32)
+        }
+        .Char { ch } => {
+            if !mods.ctrl { return .None }
+            .Char(ch)
+        }
+        .Hotkey { .. } => return .None
+    }
+    .Some(vt.KeyEvent { key: k, mods: vt.KeyMods { shift: mods.shift, alt: mods.opt, ctrl: mods.ctrl } })
+}
+
+// ---------------------------------------------------------------- state side
+
+/// The terminal's rows and columns for an area of `w` by `h` points.
+pub fn State.term_layout(mut s: State, w: f32, h: f32) {
+    s.term_cols = std.num.clamp<f32>((w - 2.0 * TERM_PAD) / s.cell_w, 10.0, 500.0).to_u64()
+    s.term_rows = std.num.clamp<f32>((h - 2.0 * TERM_PAD) / TERM_LINE, 4.0, 300.0).to_u64()
+}
+
+fn State.scroll_term(mut s: State, to: vt.ScrollTarget) {
+    let held = s.term.take()
+    if move held is .Some(t) {
+        let live = move t
+        live.scroll(to)
+        s.term = .Some(move live)
+    }
+}
+
+fn State.term_send(mut s: State, bytes: [u8]) {
+    s.scroll_term(.Bottom)
+    s.term_out.push_bytes(bytes)
+}
+
+pub fn State.on_term_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) {
+    if !s.term_alive {
+        if key is .Enter { s.want_reconnect = true }
+        return
+    }
+    let .Some(ev) = term_key(key, mods) else { return }
+    let bytes = if s.term is .Some(t) { t.encode_key(ev, .None) } else { std.bytes.Bytes.new() }
+    s.term_send(bytes)
+}
+
+pub fn State.on_term_text(mut s: State, text: str) {
+    if s.term_alive { s.term_send(text) }
+}
+
+pub fn State.on_term_paste(mut s: State, text: str) {
+    if !s.term_alive { return }
+    let bytes = if s.term is .Some(t) { t.encode_paste(text) } else { std.bytes.Bytes.new() }
+    s.term_send(bytes)
+}
+
+/// Wheel travel in points; the trackpad sends fractions of a line.
+pub fn State.on_term_wheel(mut s: State, dy: f32) {
+    s.term_wheel += dy
+    let lines = (s.term_wheel / TERM_LINE).to_i64()
+    if lines == 0 { return }
+    s.term_wheel -= lines.to_f32() * TERM_LINE
+    let alt = if s.term is .Some(t) { t.is_alt_screen() } else { true }
+    if !alt { s.scroll_term(.Delta(lines)) }
+}
+
+// ---------------------------------------------------------------- the session
+
+pub struct Session { priv child: Option<pty.Pty> = .None }
+
+pub fn Session.start(mut x: Session, mut s: State, home: str) needs { pty.PtySys, std.os.Libc, HlSys } {
+    // Reuses the dashboard's SSH connection, so it opens at once and adds no new login.
+    let args = ["-tt", "-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/homelab-%C", "-o", "ControlPersist=120", s.host.clone()]
+    x.open(mut s, "ssh", args, home)
+}
+
+fn Session.open(mut x: Session, mut s: State, program: str, args: [str], home: str) needs { pty.PtySys, std.os.Libc, HlSys } {
+    x.stop()
+    s.term_error = .None
+    s.term_out.clear()
+    let options = pty.SpawnOptions {
+        cwd: home.clone()
+        env: .Overlay([("TERM", "xterm-256color"), ("COLORTERM", "truecolor")])
+        size: pty.WinSize.new(s.term_rows.to_u16(), s.term_cols.to_u16())
+    }
+    match move (try pty.Pty.spawn(program, args, options)) {
+        .Ok(p) => {
+            if p.wait_handle().as_raw_fd() is .Some(fd) { HlSys.nonblock(fd) }
+            x.hold(move p)
+            s.term = .Some(new_screen(s.term_rows, s.term_cols))
+            s.term_alive = true
+        }
+        .Err(_) => {
+            s.term = .None
+            s.term_alive = false
+            s.term_error = .Some("can't start ssh in a terminal")
+        }
+    }
+}
+
+/// Keeps `p` as the session's child, ending any other.
+fn Session.hold(mut x: Session, move p: pty.Pty) needs { pty.PtySys, std.os.Libc } {
+    let old = std.mem.replace(mut x.child, .Some(move p))
+    if move old is .Some(q) { let _ = pty.Pty.kill_and_close(move q) }
+}
+
+pub fn Session.is_open(x: Session) -> bool { x.child.is_some() }
+
+pub fn Session.fd(x: Session) -> Option<i32> { if x.child is .Some(p) { p.wait_handle().as_raw_fd() } else { .None } }
+
+/// Moves bytes both ways and follows the window's size. Returns whether the screen changed.
+pub fn Session.pump(mut x: Session, mut s: State) -> bool needs { pty.PtySys, std.os.Libc } {
+    let child = x.child.take()
+    let screen = s.term.take()
+    let changed = false
+    let ended = false
+    if move child is .Some(c) {
+        let p = move c
+        if move screen is .Some(m) {
+            let t = move m
+            if t.rows() != s.term_rows || t.cols() != s.term_cols {
+                t.resize(s.term_rows, s.term_cols)
+                let _ = try p.resize(pty.WinSize.new(s.term_rows.to_u16(), s.term_cols.to_u16()))
+                changed = true
+            }
+            // A bounded number of reads per frame keeps the window responsive under a flood.
+            let chunk = std.bytes.Bytes.new()
+            for _ in 0..64 {
+                chunk.clear()
+                let n: u64 = (try p.read_within(mut chunk, std.time.Duration { ns: 0 })).ok() ?? 0
+                if n == 0 { break }
+                t.feed(chunk.view_of())
+                changed = true
+            }
+            let events: Vec<vt.Event> = []
+            t.drain_events(mut events)
+            for e in events { if e is .Reply(bytes) { s.term_out.push_bytes(bytes) } }
+            s.term = .Some(move t)
+        }
+        if s.term_out.len() > 0 {
+            // What ssh isn't ready for stays queued: waiting here would also stop the reading.
+            match move (try p.write_some(s.term_out.view_of())) {
+                .Ok(n) => {
+                    let rest = std.bytes.Bytes.new()
+                    rest.push_bytes(s.term_out.view_of()[n..s.term_out.len()])
+                    s.term_out = move rest
+                }
+                .Err(e) => if e.kind != .WouldBlock { ended = true }
+            }
+        }
+        if p.is_eof() { ended = true }
+        x.hold(move p)
+    } else {
+        s.term = move screen
+    }
+    if ended {
+        x.stop()
+        s.term_alive = false
+        changed = true
+    }
+    changed
+}
+
+pub fn Session.stop(mut x: Session) needs { pty.PtySys, std.os.Libc } {
+    let old = x.child.take()
+    if move old is .Some(p) { let _ = pty.Pty.kill_and_close(move p) }
+}
+
+/// Ends the session for good.
+pub fn Session.end(move x: Session) needs { pty.PtySys, std.os.Libc } {
+    let Session { child } = move x
+    if move child is .Some(p) { let _ = pty.Pty.kill_and_close(move p) }
+}

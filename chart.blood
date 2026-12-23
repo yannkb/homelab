@@ -1,0 +1,106 @@
+/// Line charts drawn with the canvas: grid, axis labels, up to two series and a hover readout.
+namespace homelab
+
+struct Series { name: str, color: u32, points: Vec<f32> }
+
+@derive(Copy, Eq)
+enum Scale { Percent, Celsius, Rate }
+
+fn Scale.show(f: Scale, x: f32) -> str {
+    match f {
+        .Percent => "${fixed(x, 0)}%"
+        .Celsius => "${fixed(x, 0)} °C"
+        .Rate => fmt_rate(x)
+    }
+}
+
+/// The range and grid step of the vertical axis.
+pub fn chart_axis(f: Scale, peak: f32) -> (f32, f32, f32) {
+    match f {
+        .Percent => (0.0, 100.0, 50.0)
+        .Celsius => (30.0, 85.0, 20.0)
+        .Rate => {
+            // 1, 2 or 5 times a power of ten, giving three steps or fewer above zero.
+            let want = std.num.max<f32>(peak, 1000.0) / 3.0
+            let step: f32 = 1.0
+            while step * 10.0 <= want { step *= 10.0 }
+            let mult: f32 = if want <= step { 1.0 } else if want <= step * 2.0 { 2.0 } else if want <= step * 5.0 { 5.0 } else { 10.0 }
+            (0.0, step * mult * 3.0, step * mult)
+        }
+    }
+}
+
+/// The sample under `x`, for `n` samples spread over a plot from `left` that is `w` wide.
+pub fn chart_pick(x: f32, left: f32, w: f32, n: u64) -> Option<u64> {
+    if n < 2 || w <= 0.0 || x < left - 6.0 || x > left + w + 6.0 { return .None }
+    let t = clamp_f32((x - left) / w, 0.0, 1.0)
+    .Some((t * (n - 1).to_f32() + 0.5).to_u64())
+}
+
+/// `at` identifies the chart in `State.hover`.
+fn chart(mut v: ui.View<Msg>, s: State, k: Look, at: u64, w: f32, h: f32, f: Scale, all: Vec<Series>) {
+    let peak: f32 = 0.0
+    let n: u64 = 0
+    for one in all {
+        n = std.num.max<u64>(n, one.points.len())
+        for p in one.points { peak = std.num.max<f32>(peak, p) }
+    }
+    let (lo, hi, step) = chart_axis(f, peak)
+    let left: f32 = if f == .Rate { 58.0 } else { 42.0 }
+    let top: f32 = 7.0
+    let plot_w = w - left
+    let plot_h = h - 2.0 * top
+    let mono = ui.Font.aligned(11.0, ui.FACE_REGULAR, .Right)
+    v.stack("chart", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        let first = (lo / step).ceil() * step
+        let y_at: f32 = first
+        while y_at <= hi + step * 0.001 {
+            let y = top + plot_h * (1.0 - (y_at - lo) / (hi - lo))
+            let _ = v.paint_rect(.{ at: ui.Rect.new(left, y, plot_w, 1.0), fill: ink(k.border) })
+            let _ = v.paint_text(f.show(y_at), .{ at: ui.Rect.new(0.0, y - 7.0, left - 8.0, 14.0), color: ink(k.muted), font: mono })
+            y_at += step
+        }
+        v.canvas_static("lines", ui.Size { w, h }) { mut c =>
+            for one in all {
+                let m = one.points.len()
+                if m < 2 { continue }
+                let st = ui.canvas.StrokeStyle { width: 1.5, ink: ink(one.color) }
+                let prev = ui.canvas.Pt.new(0.0, 0.0)
+                for i in 0..m {
+                    let x = left + plot_w * i.to_f32() / (m - 1).to_f32()
+                    let t = clamp_f32((one.points[i] - lo) / (hi - lo), 0.0, 1.0)
+                    let p = ui.canvas.Pt.new(x, top + plot_h * (1.0 - t))
+                    if i > 0 { c.line(prev, p, st) }
+                    prev = p
+                }
+            }
+        }
+        if s.hover is .Some((which, i)) && which == at && i < n && n > 1 {
+            let x = left + plot_w * i.to_f32() / (n - 1).to_f32()
+            let ago = (n - 1 - i) * 3
+            let text = if ago == 0 { "now" } else { "${ago}s ago" }
+            for one in all { if i < one.points.len() { text = "$text  ${one.name} ${f.show(one.points[i])}" } }
+            let tip_w = std.num.min<f32>(text.str_width().to_f32() * 6.4 + 16.0, w)
+            let tip_x = clamp_f32(x - tip_w * 0.5, 0.0, w - tip_w)
+            let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+            v.stack("hover", ui.Box { style: layer, w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+                let _ = v.paint_rect(.{ at: ui.Rect.new(x, top, 1.0, plot_h), fill: ink(k.faint) })
+                let _ = v.paint_rect(.{ at: ui.Rect.new(tip_x, 0.0, tip_w, 20.0), fill: ink(k.hover), radius: 5.0, border_w: 1.0, border_color: ink(k.border_strong) })
+                let _ = v.paint_text(text, .{ at: ui.Rect.new(tip_x, 3.0, tip_w, 14.0), color: ink(k.text), font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center) })
+            }
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Move => {
+                let now: Option<(u64, u64)> = match chart_pick(e.x, left, plot_w, n) {
+                    .Some(i) => .Some((at, i))
+                    .None => .None
+                }
+                if now == s.hover { ui.Reply<Msg>.Take } else { .Send(.Hover(now)) }
+            }
+            .Leave => .Send(.Hover(.None))
+            _ => .Pass
+        }
+    }
+}

@@ -1,0 +1,770 @@
+/// Data the server reports, and the pure parsing of the shell output that carries it.
+/// Nothing here touches the network or the UI, so it is all unit-tested.
+namespace homelab
+
+/// How many samples the overview charts keep (3 s apart: about 5 minutes).
+pub const HISTORY: u64 = 100
+
+pub struct Disk {
+    mount: str
+    size: u64
+    used: u64
+}
+
+pub fn Disk.pct(d: Disk) -> f32 {
+    if d.size == 0 { 0.0 } else { (d.used.to_f64() * 100.0 / d.size.to_f64()).to_f32() }
+}
+
+/// One poll of the fast metrics script.
+pub struct Sample {
+    host: str = ""
+    model: str = ""
+    os: str = ""
+    kernel: str = ""
+    uptime_s: f64 = 0.0
+    load: [f32; 3] = [0.0; 3]
+    nproc: u64 = 0
+    /// Raw `/proc/stat` cpu counters; usage comes from the difference between two samples.
+    cpu: Vec<u64> = []
+    mem_total_kb: u64 = 0
+    mem_avail_kb: u64 = 0
+    swap_total_kb: u64 = 0
+    swap_free_kb: u64 = 0
+    temp_c: Option<f32> = .None
+    disks: Vec<Disk> = []
+    /// Bytes received and sent on all interfaces but `lo`, since boot.
+    rx: u64 = 0
+    tx: u64 = 0
+    failed_units: Vec<str> = []
+    /// The firmware's under-voltage alarm (hwmon `in0_lcrit_alarm`); None when unavailable.
+    undervolt: Option<bool> = .None
+}
+
+/// The shell script the poller runs over SSH. One `key=value` line per fact.
+pub const METRICS_SCRIPT: str = r#"
+echo "host=$(hostname)"
+echo "model=$(tr -d '\0' </proc/device-tree/model 2>/dev/null)"
+. /etc/os-release 2>/dev/null; echo "os=$PRETTY_NAME"
+echo "kernel=$(uname -r)"
+echo "uptime=$(cut -d' ' -f1 /proc/uptime)"
+echo "load=$(cut -d' ' -f1-3 /proc/loadavg)"
+echo "nproc=$(nproc)"
+head -1 /proc/stat | sed 's/^cpu */cpu=/'
+awk '/^MemTotal/{t=$2}/^MemAvailable/{a=$2}/^SwapTotal/{st=$2}/^SwapFree/{sf=$2}END{print "mem="t" "a" "st" "sf}' /proc/meminfo
+echo "temp=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)"
+df -P -B1 -x tmpfs -x devtmpfs -x efivarfs -x overlay -x squashfs 2>/dev/null | awk 'NR>1{print "disk="$6" "$2" "$3}'
+awk 'NR>2{sub(":"," ");if($1!="lo"){rx+=$2;tx+=$10}}END{print "net="rx" "tx}' /proc/net/dev
+echo "failed=$(systemctl --failed --no-legend --plain --no-pager 2>/dev/null | awk '{print $1}' | paste -sd, -)"
+echo "undervolt=$(cat /sys/class/hwmon/hwmon*/in0_lcrit_alarm 2>/dev/null | head -1)"
+"#
+
+// ---------------------------------------------------------------- text helpers
+
+/// The text before and after the first `sep`.
+pub fn cut(s: str, sep: str) -> Option<(str, str)> {
+    let at: u64 = (try s.find(sep)).ok() ?? std.u64.MAX
+    if at == std.u64.MAX { return .None }
+    .Some((s[..at].clone(), s[at + sep.len()..].clone()))
+}
+
+pub fn strip_suffix(s: str, suffix: str) -> str {
+    if s.ends_with(suffix) { s[..s.len() - suffix.len()].clone() } else { s.clone() }
+}
+
+pub fn strip_prefix(s: str, prefix: str) -> str {
+    if s.starts_with(prefix) { s[prefix.len()..].clone() } else { s.clone() }
+}
+
+pub fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let in_word = false
+    for i in 0..s.len() {
+        let space = std.text.is_ascii_space(s.byte(i))
+        if space && in_word {
+            out.push(s[start..i].clone())
+            in_word = false
+        } else if !space && !in_word {
+            start = i
+            in_word = true
+        }
+    }
+    if in_word { out.push(s[start..].clone()) }
+    out
+}
+
+fn u64_or(s: str, fallback: u64) -> u64 { std.num.parse_u64(s) ?? fallback }
+
+fn f64_or(s: str, fallback: f64) -> f64 { std.num.parse_f64(s) ?? fallback }
+
+fn parse_u64_opt(s: str) -> Option<u64> { (try std.num.parse_u64(s)).ok() }
+
+fn parse_i64_opt(s: str) -> Option<i64> { (try std.num.parse_i64(s)).ok() }
+
+fn nums(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for w in words(s) {
+        if parse_u64_opt(w) is .Some(n) { out.push(n) }
+    }
+    out
+}
+
+pub fn has(xs: Vec<str>, x: str) -> bool {
+    for v in xs {
+        if v == x { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- metrics
+
+pub fn parse_sample(out: str) -> Result<Sample, str> {
+    let s = Sample {}
+    let seen_cpu = false
+    for line in out.lines() {
+        let .Some(kv) = cut(line, "=") else { continue }
+        let k = kv.0.clone()
+        let v = kv.1.trim()
+        if k == "host" {
+            s.host = v
+        } else if k == "model" {
+            s.model = v
+        } else if k == "os" {
+            s.os = v
+        } else if k == "kernel" {
+            s.kernel = v
+        } else if k == "uptime" {
+            s.uptime_s = f64_or(v, 0.0)
+        } else if k == "load" {
+            let w = words(v)
+            for i in 0..std.num.min<u64>(w.len(), 3) { s.load[i] = f64_or(w[i], 0.0).to_f32() }
+        } else if k == "nproc" {
+            s.nproc = u64_or(v, 1)
+        } else if k == "cpu" {
+            s.cpu = nums(v)
+            seen_cpu = s.cpu.len() >= 4
+        } else if k == "mem" {
+            let n = nums(v)
+            if n.len() == 4 {
+                s.mem_total_kb = n[0]
+                s.mem_avail_kb = n[1]
+                s.swap_total_kb = n[2]
+                s.swap_free_kb = n[3]
+            }
+        } else if k == "temp" {
+            s.temp_c = match parse_i64_opt(v) {
+                .Some(m) => .Some((m.to_f64() / 1000.0).to_f32())
+                .None => .None
+            }
+        } else if k == "disk" {
+            // The mount may hold spaces: the two numbers are the last two words.
+            let w = words(v)
+            if w.len() >= 3 {
+                let size = w[w.len() - 2].clone()
+                let used = w[w.len() - 1].clone()
+                let mount = v[..v.len() - size.len() - used.len() - 2].clone()
+                if parse_u64_opt(size) is .Some(sz) {
+                    if parse_u64_opt(used) is .Some(us) { s.disks.push(Disk { mount, size: sz, used: us }) }
+                }
+            }
+        } else if k == "net" {
+            let n = nums(v)
+            if n.len() == 2 {
+                s.rx = n[0]
+                s.tx = n[1]
+            }
+        } else if k == "failed" {
+            for u in v.split(",") {
+                if !u.is_empty() { s.failed_units.push(u.clone()) }
+            }
+        } else if k == "undervolt" {
+            s.undervolt = if v == "0" { .Some(false) } else if v == "1" { .Some(true) } else { .None }
+        }
+    }
+    if !seen_cpu || s.mem_total_kb == 0 { return .Err("unexpected output from the server") }
+    .Ok(s)
+}
+
+fn cpu_total(c: Vec<u64>) -> u64 {
+    let t: u64 = 0
+    for i in 0..std.num.min<u64>(c.len(), 8) { t += c[i] }
+    t
+}
+
+fn cpu_idle(c: Vec<u64>) -> u64 { c[3] + if c.len() > 4 { c[4] } else { 0 } }
+
+fn monus(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+/// CPU busy percentage between two `/proc/stat` readings.
+pub fn cpu_pct(prev: Vec<u64>, cur: Vec<u64>) -> Option<f32> {
+    if prev.len() < 4 || cur.len() < 4 { return .None }
+    // A counter that went backwards means the server restarted.
+    if cpu_total(cur) <= cpu_total(prev) || cpu_idle(cur) < cpu_idle(prev) { return .None }
+    let dt = cpu_total(cur) - cpu_total(prev)
+    let di = cpu_idle(cur) - cpu_idle(prev)
+    .Some(clamp_f32((monus(dt, di).to_f64() * 100.0 / dt.to_f64()).to_f32(), 0.0, 100.0))
+}
+
+/// What the overview shows: the latest sample plus derived rates and chart history.
+pub struct Metrics {
+    last: Option<Sample> = .None
+    cpu: Vec<f32> = []
+    mem: Vec<f32> = []
+    temp: Vec<f32> = []
+    rx: Vec<f32> = []
+    tx: Vec<f32> = []
+    last_at: u64 = 0
+}
+
+fn push_hist(mut q: Vec<f32>, v: f32) {
+    if q.len() >= HISTORY {
+        for i in 1..q.len() { q[i - 1] = q[i] }
+        q.truncate(HISTORY - 1)
+    }
+    q.push(v)
+}
+
+fn last_of(q: Vec<f32>) -> Option<f32> { if q.len() == 0 { .None } else { .Some(q[q.len() - 1]) } }
+
+/// Adds a sample taken at `at_ns` on the monotonic clock.
+pub fn Metrics.add(mut m: Metrics, move s: Sample, at_ns: u64) {
+    if m.last is .Some(prev) {
+        if cpu_pct(prev.cpu, s.cpu) is .Some(c) { push_hist(mut m.cpu, c) }
+        let dt = std.num.max<f64>(monus(at_ns, m.last_at).to_f64() / 1000000000.0, 0.001)
+        push_hist(mut m.rx, (monus(s.rx, prev.rx).to_f64() / dt).to_f32())
+        push_hist(mut m.tx, (monus(s.tx, prev.tx).to_f64() / dt).to_f32())
+    }
+    if s.mem_total_kb > 0 {
+        push_hist(mut m.mem, (monus(s.mem_total_kb, s.mem_avail_kb).to_f64() * 100.0 / s.mem_total_kb.to_f64()).to_f32())
+    }
+    if s.temp_c is .Some(t) { push_hist(mut m.temp, t) }
+    m.last = .Some(move s)
+    m.last_at = at_ns
+}
+
+pub fn Metrics.cpu_now(m: Metrics) -> Option<f32> { last_of(m.cpu) }
+
+pub fn Metrics.mem_now(m: Metrics) -> Option<f32> { last_of(m.mem) }
+
+// ---------------------------------------------------------------- services
+
+/// The slower inventory script: systemd units, enabled unit files, containers and their stats.
+pub const SERVICES_SCRIPT: str = r#"
+echo "@@docker"
+command -v docker >/dev/null 2>&1 && echo yes
+echo "@@units"
+systemctl list-units --type=service --all --no-legend --plain --no-pager 2>/dev/null
+echo "@@enabled"
+systemctl list-unit-files --type=service --state=enabled --no-legend --plain --no-pager 2>/dev/null | awk '{print $1}'
+echo "@@containers"
+docker ps -a --format '{{json .}}' 2>/dev/null
+echo "@@stats"
+docker stats --no-stream --format '{{json .}}' 2>/dev/null
+# Docker is optional: without it the line above exits 127, which would fail the whole poll.
+exit 0
+"#
+
+pub struct Unit {
+    name: str
+    active: str
+    sub: str
+    description: str
+    enabled: bool = false
+}
+
+pub fn Unit.short(u: Unit) -> str { strip_suffix(u.name, ".service") }
+
+pub fn Unit.is_running(u: Unit) -> bool { u.active == "active" || u.active == "activating" || u.active == "reloading" }
+
+pub fn Unit.is_failed(u: Unit) -> bool { u.active == "failed" }
+
+/// A daemon, as opposed to a one-shot job that ran and exited.
+pub fn Unit.is_long_running(u: Unit) -> bool {
+    for s in ["running", "listening", "auto-restart", "start", "start-pre", "start-post", "reload"] {
+        if u.sub == s { return true }
+    }
+    false
+}
+
+pub struct Container {
+    name: str
+    image: str = ""
+    state: str = ""
+    status: str = ""
+    ports: str = ""
+    health: str = ""
+    cpu: str = ""
+    mem: str = ""
+    /// Owned by a NixOS `docker-<name>.service` unit. Such containers are declared in the Nix
+    /// config: actions go through systemd and removal is not offered.
+    nix_unit: Option<str> = .None
+}
+
+pub fn Container.is_running(c: Container) -> bool { c.state == "running" || c.state == "restarting" }
+
+pub struct Inventory {
+    units: Vec<Unit> = []
+    containers: Vec<Container> = []
+    /// Docker is installed on the server.
+    docker: bool = false
+}
+
+/// Whether a container row already stands for this unit.
+pub fn Inventory.owns_unit(inv: Inventory, unit: str) -> bool {
+    for c in inv.containers {
+        if c.nix_unit is .Some(u) && u == unit { return true }
+    }
+    false
+}
+
+/// Plumbing units most people never touch; hidden unless "All" is picked.
+pub fn is_system_unit(name: str) -> bool {
+    for p in [
+        "systemd-", "dbus", "getty@", "serial-getty@", "autovt@", "user@", "user-runtime-dir@", "nscd", "kmod",
+        "modprobe@", "polkit", "reload-systemd", "mount-pstore", "network-", "nix-", "nixos-", "audit", "logrotate",
+        "suid-sql", "save-hwclock", "firewall", "resolvconf", "lvm", "dhcpcd", "wpa_supplicant", "linger-users",
+        "post-resume", "pre-sleep", "post-boot", "prepare-kexec", "generate-shutdown", "container-getty",
+        "emergency", "rescue", "initrd", "rngd", "fstrim", "e2scrub", "console-", "kbd", "keys", "domainname",
+        "suid-", "zfs", "mdmonitor", "ldconfig", "sshd-keygen", "dynamic-", "dm-event", "home-manager", "sysinit",
+    ] {
+        if name.starts_with(p) { return true }
+    }
+    false
+}
+
+fn json_field(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) { x.as_str() } else { .None }
+}
+
+fn json_text(v: std.json.Value, key: str) -> str { json_field(v, key) ?? "" }
+
+struct Stat { name: str, cpu: str, mem: str }
+
+pub fn parse_inventory(out: str) -> Inventory {
+    let section = ""
+    let all: Vec<Unit> = []
+    let enabled: Set<str> = Set.new()
+    let containers: Vec<Container> = []
+    let stats: Vec<Stat> = []
+    let docker = false
+    for raw in out.lines() {
+        if raw.starts_with("@@") {
+            section = raw[2..].clone()
+            continue
+        }
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        if section == "units" {
+            // UNIT LOAD ACTIVE SUB DESCRIPTION…  (a leading ● marks failed units on some versions)
+            let (cols, rest) = split_columns(strip_prefix(line, "●"), 4)
+            if cols.len() < 4 { continue }
+            // Templates such as getty@.service never run themselves.
+            if cols[1] != "loaded" || !cols[0].ends_with(".service") || cols[0].ends_with("@.service") { continue }
+            all.push(Unit { name: cols[0].clone(), active: cols[2].clone(), sub: cols[3].clone(), description: rest })
+        } else if section == "enabled" {
+            enabled.insert(line)
+        } else if section == "docker" {
+            docker = line == "yes"
+        } else if section == "containers" {
+            let .Some(v) = (try std.json.Value.parse(line)).ok() else { continue }
+            containers.push(Container {
+                name: json_text(v, "Names")
+                image: json_text(v, "Image")
+                state: json_text(v, "State")
+                status: json_text(v, "Status")
+                ports: compact_ports(json_text(v, "Ports"))
+                health: json_text(v, "HealthStatus")
+            })
+        } else if section == "stats" {
+            let .Some(v) = (try std.json.Value.parse(line)).ok() else { continue }
+            let usage = json_text(v, "MemUsage")
+            let mem = if cut(usage, " / ") is .Some(p) { p.0.clone() } else { usage.clone() }
+            stats.push(Stat { name: json_text(v, "Name"), cpu: json_text(v, "CPUPerc"), mem })
+        }
+    }
+    // Keep what someone would manage: running, failed, or enabled-to-start units.
+    let units: Vec<Unit> = []
+    for u in move all {
+        let on = enabled.contains(u.name)
+        if u.is_running() || u.is_failed() || on { units.push(Unit { enabled: on, ..u }) }
+    }
+    units.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for c in mut containers {
+        let unit = "docker-${c.name}.service"
+        for u in units {
+            if u.name == unit { c.nix_unit = .Some(unit.clone()) }
+        }
+        for s in stats {
+            if s.name == c.name {
+                c.cpu = s.cpu.clone()
+                c.mem = s.mem.clone()
+            }
+        }
+    }
+    containers.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    let with_docker = docker || containers.len() > 0
+    Inventory { units, containers, docker: with_docker }
+}
+
+/// The first `n` whitespace-separated columns, and the rest of the line as one string.
+fn split_columns(line: str, n: u64) -> (Vec<str>, str) {
+    let cols: Vec<str> = []
+    let rest = line.trim()
+    while cols.len() < n && !rest.is_empty() {
+        let end: u64 = 0
+        while end < rest.len() && !std.text.is_ascii_space(rest.byte(end)) { end += 1 }
+        cols.push(rest[..end].clone())
+        rest = rest[end..].trim()
+    }
+    (cols, rest)
+}
+
+/// `0.0.0.0:8096->8096/tcp, [::]:8096->8096/tcp` → `8096→8096/tcp`.
+fn compact_ports(raw: str) -> str {
+    let out: Vec<str> = []
+    for part in raw.split(", ") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        let short = p.clone()
+        if cut(p, "->") is .Some(hc) {
+            let bits = hc.0.split(":")
+            short = "${bits[bits.len() - 1]}→${hc.1}"
+        }
+        if !has(out, short) { out.push(short) }
+    }
+    std.text.join(out, ", ")
+}
+
+// ---------------------------------------------------------------- logs
+
+@derive(Eq)
+pub enum LogSource {
+    System
+    Unit(str)
+    Container(str)
+}
+
+pub fn LogSource.label(s: LogSource) -> str {
+    match s {
+        .System => "System journal"
+        .Unit(u) => strip_suffix(u, ".service")
+        .Container(c) => c.clone()
+    }
+}
+
+/// Journal priority filter: 0 all, 1 warnings and worse, 2 errors and worse.
+pub fn log_command(src: LogSource, level: u64, lines: u64) -> Result<str, str> {
+    if src is .Container(c) {
+        let name = safe_name(c)?
+        return .Ok("docker logs --tail $lines --timestamps ${sh_quote(name)} 2>&1")
+    }
+    let cmd = "journalctl --no-pager -o json -n $lines"
+    if src is .Unit(u) {
+        let name = safe_name(u)?
+        cmd.push(" -u ${sh_quote(name)}")
+    }
+    if level == 1 { cmd.push(" -p warning") }
+    if level == 2 { cmd.push(" -p err") }
+    .Ok(cmd)
+}
+
+pub struct LogLine {
+    time: str
+    source: str
+    message: str
+    /// syslog priority: 0 emerg … 3 err, 4 warning, 6 info, 7 debug.
+    priority: u64
+}
+
+/// `offset_s` is the local time zone's offset, for the journal's Unix times.
+pub fn parse_logs(src: LogSource, out: str, offset_s: i64) -> Vec<LogLine> {
+    let lines: Vec<LogLine> = []
+    for l in out.lines() {
+        if src is .Container(name) {
+            if l.trim().is_empty() { continue }
+            let ts = ""
+            let msg = l.clone()
+            if cut(l, " ") is .Some(p) {
+                ts = p.0.clone()
+                msg = p.1.clone()
+            }
+            let lower = std.text.ascii_lower_str(msg)
+            let priority: u64 = if lower.contains("error") || lower.contains("[err") || lower.contains("fatal") { 3 }
+                else if lower.contains("warn") { 4 }
+                else { 6 }
+            // A line without Docker's timestamp keeps its text, and shows no time.
+            let time = if ts.len() >= 19 && ts.is_char_boundary(11) && ts.is_char_boundary(19) { ts[11..19].clone() } else { "" }
+            lines.push(LogLine { time, source: name.clone(), message: strip_ansi(msg), priority })
+        } else if parse_journal_json(l, offset_s) is .Some(line) {
+            lines.push(line.clone())
+        }
+    }
+    lines
+}
+
+fn journal_message(v: std.json.Value) -> Option<str> {
+    let .Some(m) = v.get_view("MESSAGE") else { return .None }
+    if m.as_str() is .Some(s) { return .Some(s.clone()) }
+    if !m.is_array() { return .None }
+    // Non-UTF-8 messages arrive as byte arrays.
+    let bytes: Vec<u8> = []
+    for i in 0..m.len() {
+        if m.at_view(i) is .Some(b) {
+            if b.as_u64() is .Some(n) { bytes.push(n.to_u8()) }
+        }
+    }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+fn parse_journal_json(line: str, offset_s: i64) -> Option<LogLine> {
+    let .Some(v) = (try std.json.Value.parse(line)).ok() else { return .None }
+    let .Some(message) = journal_message(v) else { return .None }
+    let .Some(micros) = parse_i64_opt(json_text(v, "__REALTIME_TIMESTAMP")) else { return .None }
+    let source = json_text(v, "SYSLOG_IDENTIFIER")
+    if source.is_empty() { source = strip_suffix(json_text(v, "_SYSTEMD_UNIT"), ".service") }
+    if source.is_empty() { source = json_text(v, "_COMM") }
+    let priority = u64_or(json_text(v, "PRIORITY"), 6)
+    .Some(LogLine { time: clock_time(micros / 1000000, offset_s), source, message: strip_ansi(message), priority })
+}
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `HH:MM:SS` for a Unix time, `offset_s` seconds east of UTC.
+pub fn clock_time(secs: i64, offset_s: i64) -> str {
+    let day = ((secs + offset_s) % 86400 + 86400) % 86400
+    "${two(day / 3600)}:${two(day % 3600 / 60)}:${two(day % 60)}"
+}
+
+/// Drops terminal colour sequences (`ESC [ … letter`).
+pub fn strip_ansi(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b != 0x1b {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        i += 1
+        if i < s.len() && s.byte(i) == '[' {
+            i += 1
+            while i < s.len() && !std.text.is_ascii_alpha(s.byte(i)) { i += 1 }
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// ---------------------------------------------------------------- NixOS
+
+/// The NixOS state, and the output of the latest `nixos-upgrade.service` run.
+pub const NIXOS_SCRIPT: str = r#"
+echo "version=$(nixos-version)"
+echo "generation=$(readlink /nix/var/nix/profiles/system | sed 's/^system-\([0-9]*\)-link$/\1/')"
+[ "$(readlink /run/booted-system/kernel)" = "$(readlink /run/current-system/kernel)" ] && echo "reboot=0" || echo "reboot=1"
+echo "flake=$(grep -ho -- '--flake [^ ]*' $(systemctl cat nixos-upgrade.service 2>/dev/null | sed -n 's/^ExecStart=\([^ ]*\).*/\1/p') 2>/dev/null | head -1 | cut -d' ' -f2)"
+systemctl show nixos-upgrade.service -p ActiveState -p Result -p ExecMainStartTimestamp -p ExecMainExitTimestamp --timestamp=unix 2>/dev/null
+systemctl show nixos-upgrade.timer -p NextElapseUSecRealtime --timestamp=unix 2>/dev/null
+echo "@@generations"
+ls -l --time-style=+%s /nix/var/nix/profiles/ 2>/dev/null | awk '$NF ~ /^\/nix\/store/ && $(NF-2) ~ /^system-[0-9]+-link$/ {print $(NF-2), $(NF-3)}'
+start=$(systemctl show nixos-upgrade.service -p ExecMainStartTimestamp --timestamp=unix --value 2>/dev/null | tr -d @)
+echo "@@log"
+[ -n "$start" ] && journalctl -u nixos-upgrade.service --since "@$start" -o cat --no-pager 2>/dev/null | tail -n 400
+# With no previous run the test above is false and exits 1, which would fail the whole poll.
+exit 0
+"#
+
+/// Runs the server's own auto-upgrade unit, so a manual apply is exactly the weekly one.
+pub const NIXOS_APPLY: str = "sudo -n systemctl start --no-block nixos-upgrade.service"
+
+@derive(Copy)
+pub struct Generation { n: u64, at: i64 }
+
+pub struct NixInfo {
+    version: str = ""
+    generation: u64 = 0
+    /// The running kernel differs from the configured one: a reboot finishes the switch.
+    reboot_needed: bool = false
+    flake: str = ""
+    /// `nixos-upgrade.service`: activating while it runs.
+    state: str = ""
+    result: str = ""
+    started: Option<i64> = .None
+    finished: Option<i64> = .None
+    next_run: Option<i64> = .None
+    /// Newest first.
+    generations: Vec<Generation> = []
+    log: Vec<str> = []
+}
+
+pub fn NixInfo.running(n: NixInfo) -> bool { n.state == "activating" || n.state == "reloading" }
+
+/// The last run failed (and none is running now).
+pub fn NixInfo.failed(n: NixInfo) -> bool { !n.running() && !n.result.is_empty() && n.result != "success" }
+
+fn unix_ts(v: str) -> Option<i64> {
+    match parse_i64_opt(strip_prefix(v, "@")) {
+        .Some(t) => if t > 0 { .Some(t) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn parse_nixos(out: str) -> Result<NixInfo, str> {
+    let n = NixInfo {}
+    let section = ""
+    for line in out.lines() {
+        if line == "@@generations" || line == "@@log" {
+            section = line.clone()
+            continue
+        }
+        if section == "@@log" {
+            n.log.push(strip_ansi(line))
+            continue
+        }
+        if section == "@@generations" {
+            let w = words(line)
+            if w.len() < 2 { continue }
+            let id = parse_u64_opt(strip_suffix(strip_prefix(w[0], "system-"), "-link"))
+            let at = parse_i64_opt(w[1])
+            if id is .Some(g) {
+                if at is .Some(t) { n.generations.push(Generation { n: g, at: t }) }
+            }
+            continue
+        }
+        let .Some(kv) = cut(line, "=") else { continue }
+        let k = kv.0.clone()
+        let v = kv.1.trim()
+        if k == "version" {
+            n.version = v
+        } else if k == "generation" {
+            n.generation = u64_or(v, 0)
+        } else if k == "reboot" {
+            n.reboot_needed = v == "1"
+        } else if k == "flake" {
+            n.flake = v
+        } else if k == "ActiveState" {
+            n.state = v
+        } else if k == "Result" {
+            n.result = v
+        } else if k == "ExecMainStartTimestamp" {
+            n.started = unix_ts(v)
+        } else if k == "ExecMainExitTimestamp" {
+            n.finished = unix_ts(v)
+        } else if k == "NextElapseUSecRealtime" {
+            n.next_run = unix_ts(v)
+        }
+    }
+    if n.version.is_empty() { return .Err("not a NixOS system, or nixos-version is missing") }
+    n.generations.sort_by { a, b => b.n.cmp(a.n) }
+    .Ok(n)
+}
+
+// ---------------------------------------------------------------- commands
+
+/// Names that are safe to splice into a shell command (units, containers, images).
+pub fn safe_name(raw: str) -> Result<str, str> {
+    let s = raw.trim()
+    let ok = !s.is_empty() && s.byte(0) != '-'
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '@' && b != '.' && b != '_' && b != ':' && b != '/' && b != '-' { ok = false }
+    }
+    if ok { .Ok(s) } else { .Err("“$s” is not a valid name") }
+}
+
+pub fn sh_quote(s: str) -> str { "'${s.replace("'", r"'\''")}'" }
+
+/// A new container from the add form: `docker run -d` with a restart policy.
+/// `ports`, `volumes` and `env` are comma separated.
+pub struct NewContainer {
+    name: str = ""
+    image: str = ""
+    ports: str = ""
+    volumes: str = ""
+    env: str = ""
+}
+
+fn items(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in s.replace("\n", ",").split(",") {
+        let p = part.trim()
+        if !p.is_empty() { out.push(p) }
+    }
+    out
+}
+
+fn is_port(p: str) -> bool {
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if !std.text.is_ascii_digit(b) && b != ':' && b != '.' && b != '/' && b != 't' && b != 'c' && b != 'p' && b != 'u' && b != 'd' { return false }
+    }
+    true
+}
+
+pub fn NewContainer.command(c: NewContainer) -> Result<str, str> {
+    let .Ok(name) = safe_name(c.name) else { return .Err("Name: letters, digits and . _ - only") }
+    let .Ok(image) = safe_name(c.image) else { return .Err("Image: e.g. nginx:latest or ghcr.io/user/app") }
+    let cmd = "docker run -d --name ${sh_quote(name)} --restart unless-stopped"
+    for p in items(c.ports) {
+        if !is_port(p) { return .Err("Port “$p”: use host:container, e.g. 8080:80") }
+        cmd.push(" -p ${sh_quote(p)}")
+    }
+    for v in items(c.volumes) {
+        if !v.contains(":") { return .Err("Volume “$v”: use /host/path:/container/path") }
+        cmd.push(" -v ${sh_quote(v)}")
+    }
+    for e in items(c.env) {
+        if !e.contains("=") { return .Err("Variable “$e”: use KEY=value") }
+        cmd.push(" -e ${sh_quote(e)}")
+    }
+    cmd.push(" ${sh_quote(image)}")
+    .Ok(cmd)
+}
+
+// ---------------------------------------------------------------- formatting
+
+/// `x` rounded to `decimals` places.
+pub fn fixed(x: f32, decimals: u64) -> str { std.text.fmt_f64_fixed(x.to_f64(), decimals) }
+
+pub fn fmt_bytes(b: f64) -> str {
+    let units = ["B", "KB", "MB", "GB", "TB", "PB"]
+    let v = b
+    let i: u64 = 0
+    while v >= 1000.0 && i < 5 {
+        v = v / 1000.0
+        i += 1
+    }
+    let places: u64 = if i > 0 && v < 10.0 { 1 } else { 0 }
+    "${std.text.fmt_f64_fixed(v, places)} ${units[i]}"
+}
+
+pub fn fmt_rate(bps: f32) -> str { "${fmt_bytes(bps.to_f64())}/s" }
+
+pub fn fmt_uptime(secs: f64) -> str {
+    let s = secs.to_u64()
+    let d = s / 86400
+    let h = s % 86400 / 3600
+    let m = s % 3600 / 60
+    if d > 0 { "${d}d ${h}h" } else if h > 0 { "${h}h ${m}m" } else { "${m}m" }
+}
+
+pub fn fmt_ago(secs: u64) -> str {
+    if secs < 10 { "just now" }
+    else if secs < 60 { "${secs}s ago" }
+    else if secs < 3600 { "${secs / 60}m ago" }
+    else if secs < 86400 { "${secs / 3600}h ago" }
+    else { "${secs / 86400}d ago" }
+}
+
+/// "in 5 days", "3h ago" for a Unix time relative to `now`.
+pub fn fmt_when(t: i64, now: i64) -> str {
+    if t < now { return fmt_ago((now - t).to_u64()) }
+    let d = (t - now).to_u64()
+    if d < 60 { "in under a minute" }
+    else if d < 3600 { "in ${d / 60}m" }
+    else if d < 86400 { "in ${d / 3600}h" }
+    else { "in ${d / 86400} days" }
+}

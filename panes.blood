@@ -1,0 +1,311 @@
+/// The Logs and Terminal pages, which fill the window, and the dialogs.
+namespace homelab
+
+fn fill_box(gap: f32) -> ui.Box { ui.Box { w: .Fill, h: .Fill, gap, pad: ui.Insets { left: PAD, right: PAD, top: 4.0, bottom: PAD } } }
+
+// ---------------------------------------------------------------- logs
+
+const PICKER_W: f32 = 240.0
+
+fn logs_page(mut v: ui.View<Msg>, s: State, k: Look) {
+    v.col("logs", fill_box(12.0)) { mut v =>
+        v.row("controls", ui.Box { h: .Fixed { pt: 28.0 }, gap: 10.0, align: .Center }) { mut v =>
+            v.stack("picker", ui.Box { w: .Fixed { pt: PICKER_W }, h: .Fixed { pt: 28.0 } }) { mut v =>
+                let id = v.scope_id().child("hit")
+                let st = v.style(ui.Style {
+                    font: ui.Font.sized(0.0, 0), bg: .Some(ink(k.panel)), hover_bg: .Some(ink(k.hover)), border_w: 1.0, border: .Some(ink(k.border_strong)), radius: 6.0, focus_for: id
+                })
+                v.button_box("hit", "Log source: ${s.log_src.label()}", .Fill, .Fill, st, .LogPicker(!s.log_picker))
+                v.row("words", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    fill_line(mut v, "label", s.log_src.label(), 13.0, ui.FACE_REGULAR, k.text)
+                    icon(mut v, "arrow", "chevron.up.chevron.down", 12.0, k.muted)
+                }
+                v.decorative()
+            }
+            // Severity is a journal field; container output has none.
+            let journal = match s.log_src {
+                .Container(_) => false
+                _ => true
+            }
+            if journal { segments(mut v, "level", k, ["All", "Warnings", "Errors"], s.log_level, 90.0) { i => .LogLevel(i) } }
+            gap_x(mut v, "gap")
+            if s.log_loading { muted(mut v, "busy", "Loading…", k) }
+            follow_switch(mut v, k, s.log_follow)
+            button(mut v, "copy", k, .Neutral, "", "Copy", !s.log_lines.is_empty(), .CopyLogs)
+            button(mut v, "reload", k, .Neutral, "", "Reload", true, .LogReload)
+        }
+        muted(mut v, "count", "${s.log_lines.len()} lines, newest at the bottom", k)
+        let st = v.style(ui.Style { bg: .Some(ink(k.panel)), border_w: 1.0, border: .Some(ink(k.border)), radius: 8.0, clip_children: true })
+        v.scroll("lines", ui.Box { style: st, w: .Fill, h: .Fill, pad: ui.Insets.xy(14.0, 6.0), gap: 4.0 }) { mut v =>
+            if s.log_error is .Some(e) {
+                empty(mut v, "error", k, "Couldn't read logs", e)
+                return
+            }
+            if s.log_lines.is_empty() {
+                if s.log_loading { empty(mut v, "loading", k, "Loading…", "") } else { empty(mut v, "none", k, "No log lines", "Nothing matches this filter.") }
+                return
+            }
+            let time = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(ink(k.faint)) })
+            let from = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(ink(k.muted)) })
+            for i in 0..s.log_lines.len() {
+                let l = s.log_lines[i]
+                let color = if l.priority <= 3 { k.bad } else if l.priority == 4 { k.warn } else if l.priority == 7 { k.faint } else { k.text }
+                v.row_ix(i, ui.Box { gap: 12.0 }) { mut v =>
+                    v.text_box("time", l.time, .Fixed { pt: 64.0 }, .Fixed { pt: 14.0 }, time)
+                    v.text_box("from", l.source, .Fixed { pt: 120.0 }, .Fixed { pt: 14.0 }, from)
+                    para(mut v, "message", l.message, 12.0, ui.FACE_MONO, color)
+                }
+            }
+        }
+    }
+}
+
+fn lines_text(rows: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for r in rows {
+        out.push_str(r)
+        out.push_byte(10)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn State.log_text(s: State) -> str {
+    let rows: Vec<str> = []
+    for l in s.log_lines { rows.push("${l.time} ${l.source} ${l.message}") }
+    lines_text(rows)
+}
+
+fn follow_switch(mut v: ui.View<Msg>, k: Look, on: bool) {
+    v.stack("follow", ui.Box { w: .Fixed { pt: 92.0 }, h: .Fixed { pt: 28.0 } }) { mut v =>
+        let id = v.scope_id().child("hit")
+        let hit = v.style(ui.Style { font: ui.Font.sized(0.0, 0), bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(k.hover)), radius: 6.0, focus_for: id })
+        v.button_box("hit", "Follow", .Fill, .Fill, hit, .LogFollow)
+        v.describe_switch(on)
+        v.row("art", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+            line(mut v, "label", "Follow", 13.0, ui.FACE_REGULAR, k.text)
+            let track = v.style(ui.Style { bg: .Some(ink(if on { k.good } else { k.border_strong })), radius: 8.0 })
+            let knob = v.style(ui.Style { bg: .Some(ink(0xffffff)), radius: 6.0 })
+            v.row("track", ui.Box { style: track, w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 16.0 }, pad: ui.Insets.all(2.0), justify: if on { .End } else { .Start } }) { mut v =>
+                v.rect("knob", ui.Box { style: knob, w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 } })
+            }
+        }
+        v.decorative()
+    }
+}
+
+/// The open list of log sources, drawn over the page under its button.
+fn log_menu(mut v: ui.View<Msg>, s: State, k: Look) {
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let layer = v.style(ui.Style { overlay: true })
+    v.stack("menu", ui.Box { style: layer, w: .Fill, h: .Fill }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .LogPicker(false))
+        v.rect("backdrop", ui.Box { style: clear, w: .Fill, h: .Fill })
+        v.on_click(.LogPicker(false))
+        v.decorative()
+        v.col("place", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: s.panel_x() + PAD, top: INSET + TOOLBAR_H + 36.0 } }) { mut v =>
+            let st = v.style(ui.Style {
+                overlay: true, bg: .Some(ink(k.panel)), border_w: 1.0, border: .Some(ink(k.border_strong)), radius: 8.0, clip_children: true
+                shadow_blur: 14.0, shadow_dy: 5.0, shadow_alpha: 0.25
+            })
+            let all = s.log_sources()
+            let h = std.num.min<f32>(all.len().to_f32() * 28.0 + 8.0, s.win_h - 180.0)
+            v.scroll("list", ui.Box { style: st, w: .Fixed { pt: PICKER_W }, h: .Fixed { pt: h }, pad: ui.Insets.all(4.0) }) { mut v =>
+                for i in 0..all.len() {
+                    let kind = match all[i] {
+                        .System => ""
+                        .Unit(_) => "service"
+                        .Container(_) => "container"
+                    }
+                    v.stack_ix(i, ui.Box { h: .Fixed { pt: 28.0 } }) { mut v =>
+                        let on = all[i] == s.log_src
+                        let one = v.style(ui.Style { font: ui.Font.sized(0.0, 0), bg: .Some(ink(if on { k.hover } else { k.panel })), hover_bg: .Some(ink(k.hover)), radius: 5.0 })
+                        v.button_box("hit", all[i].label(), .Fill, .Fill, one, .ShowLogs(all[i].clone()))
+                        v.row("words", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                            fill_line(mut v, "label", all[i].label(), 13.0, ui.FACE_REGULAR, k.text)
+                            if !kind.is_empty() { muted(mut v, "kind", kind, k) }
+                        }
+                        v.decorative()
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- terminal
+
+fn terminal_page(mut v: ui.View<Msg>, s: State, k: Look) {
+    v.col("terminal", fill_box(10.0)) { mut v =>
+        v.row("bar", mid(10.0)) { mut v =>
+            fill_line(mut v, "info", "ssh ${s.host} · ${s.term_cols}×${s.term_rows} · ⌘V pastes", 12.0, ui.FACE_REGULAR, k.muted)
+            button(mut v, "reconnect", k, .Ghost, "", "Reconnect", true, .Reconnect)
+            button(mut v, "external", k, .Ghost, "", if s.kitty { "Open in kitty" } else { "Open in Terminal" }, true, .ExternalTerminal)
+        }
+        let st = v.style(ui.Style {
+            bg: .Some(ink(TERM_BG)), border_w: 1.0, border: .Some(ink(if s.term_focused { k.blue } else { k.border })), radius: 8.0, clip_children: true
+        })
+        v.stack("screen", ui.Box { style: st, w: .Fill, h: .Fill }) { mut v =>
+            v.describe(0, "Terminal, ssh ${s.host}")
+            let note = ""
+            if s.term is .Some(t) {
+                paint_screen(mut v, s, t)
+                let back = t.viewport_offset()
+                if back > 0 { note = "Scrolled back $back lines · type to return" } else if !s.term_alive { note = "Session ended · press Return to reconnect" }
+            } else {
+                note = s.term_error ?? "Connecting…"
+            }
+            if !note.is_empty() {
+                v.col("note", ui.Box { pad: ui.Insets { top: 10.0 }, align: .Center }) { mut v =>
+                    let pill = v.style(ui.Style {
+                        font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(ink(k.text)), bg: .Some(ink(k.hover)), border_w: 1.0, border: .Some(ink(k.border_strong))
+                        radius: 14.0, pad: ui.Insets.xy(12.0, 5.0)
+                    })
+                    v.text_box("pill", note, .Hug, .Fixed { pt: 28.0 }, pill)
+                }
+            }
+        }
+        v.on_input { move e =>
+            match e.kind {
+                .Down { .. } => ui.Reply<Msg>.Send(.TermPress)
+                .Wheel { dy, .. } => .Send(.TermWheel(dy))
+                .Key { key, .. } => {
+                    if e.mods.cmd && key is .Char { ch } && ch == 'v' { return .Send(.TermPaste) }
+                    // ⌘ shortcuts belong to the app; plain characters arrive as text.
+                    if term_key(key, e.mods).is_some() { .Send(.TermKey { key, mods: e.mods }) } else { .Pass }
+                }
+                .Text { text } => .Send(.TermText(text.clone()))
+                .Focus => .Send(.TermFocus(true))
+                .Blur => .Send(.TermFocus(false))
+                _ => .Pass
+            }
+        }
+    }
+}
+
+/// Where macOS shows input help: the terminal's cursor, in window points.
+fn State.term_ime(s: State) -> ui.ImeCursor {
+    let c = if s.term is .Some(t) { t.cursor() } else { return ui.ImeCursor.inactive() }
+    let x = s.win_w - s.term_cols.to_f32() * s.cell_w - PAD + c.col.to_f32() * s.cell_w
+    let y = s.win_h - s.term_rows.to_f32() * TERM_LINE - PAD + c.row.to_f32() * TERM_LINE
+    ui.ImeCursor.at(ui.Rect.new(x, y, s.cell_w, TERM_LINE), 0, 0)
+}
+
+fn paint_screen(mut v: ui.View<Msg>, s: State, t: vt.Terminal) {
+    let snap = t.snapshot()
+    let cw = s.cell_w
+    for r in 0..snap.rows.len() {
+        let y = TERM_PAD + r.to_f32() * TERM_LINE
+        for b in snap.rows[r].bg_spans {
+            let at = ui.Rect.new(TERM_PAD + b.start_col.to_f32() * cw, y, (b.end_col - b.start_col).to_f32() * cw, TERM_LINE)
+            let _ = v.paint_rect(.{ at, fill: ink(term_rgb(t, b.color, TERM_FG)) })
+        }
+        for run in snap.rows[r].runs {
+            // `bg_spans` leaves out reversed cells whose text has the default colour.
+            if run.style.has_attr(vt.ATTR_REVERSE) && run.style.fg() is .Default {
+                let at = ui.Rect.new(TERM_PAD + run.start_col.to_f32() * cw, y, (run.end_col - run.start_col).to_f32() * cw, TERM_LINE)
+                let _ = v.paint_rect(.{ at, fill: ink(TERM_FG) })
+            }
+            if run.style.has_attr(vt.ATTR_HIDDEN) || run.text.trim().is_empty() { continue }
+            let bold = run.style.has_attr(vt.ATTR_BOLD)
+            let x = TERM_PAD + run.start_col.to_f32() * cw
+            let wide = (run.end_col - run.start_col).to_f32() * cw
+            let color = ink(run_ink(t, run.style))
+            let font = ui.Font.sized(TERM_FONT, ui.FACE_MONO)
+            let _ = v.paint_text(run.text, .{ at: ui.Rect.new(x, y + 1.0, wide + cw, TERM_LINE), color, font })
+            // The monospace face has one weight; a second pass a third of a point over reads as bold.
+            if bold { let _ = v.paint_text(run.text, .{ at: ui.Rect.new(x + 0.35, y + 1.0, wide + cw, TERM_LINE), color, font }) }
+            if run.style.has_attr(vt.ATTR_UNDERLINE) { let _ = v.paint_rect(.{ at: ui.Rect.new(x, y + TERM_LINE - 2.0, wide, 1.0), fill: color }) }
+        }
+    }
+    let c = t.cursor()
+    if s.term_focused && s.term_alive && c.visible && t.viewport_offset() == 0 {
+        let at = ui.Rect.new(TERM_PAD + c.col.to_f32() * cw, TERM_PAD + c.row.to_f32() * TERM_LINE, cw, TERM_LINE)
+        let _ = v.paint_rect(.{ at, fill: ui.Color.from_rgb(TERM_FG, 0.55), radius: 1.0 })
+    }
+}
+
+// ---------------------------------------------------------------- dialogs
+
+fn dialogs(mut v: ui.View<Msg>, s: State, k: Look) {
+    let .Some(m) = s.modal else { return }
+    let host = s.name()
+    match m {
+        .Power => {
+            let text = "Restart or shut down $host. Everything running on it stops. After a shutdown, it needs a power cycle to come back."
+            dialog(mut v, k, 440.0, "Power", text) { mut v =>
+                actions(mut v, k) { mut v =>
+                    button(mut v, "off", k, .Danger, "", "Shut down", true, .DoPower(.Shutdown))
+                    button(mut v, "reboot", k, .Contrast, "", "Restart", true, .DoPower(.Reboot))
+                }
+            }
+        }
+        .ApplyNix => {
+            let repo = "the config repo"
+            if s.nix is .Some(n) {
+                let url = strip_prefix(n.flake, "git+ssh://git@")
+                repo = if cut(url, "?") is .Some((left, _)) { left } else { url }
+            }
+            let text = "Builds and switches $host to the latest main of $repo, the same run as the weekly auto-upgrade. Services whose config changed restart, and SSH may drop for a moment. If something breaks, `sudo nixos-rebuild switch --rollback` in the terminal returns to the previous generation."
+            dialog(mut v, k, 480.0, "Apply NixOS config?", text) { mut v =>
+                actions(mut v, k) { mut v => button(mut v, "apply", k, .Contrast, "", "Apply", true, .ApplyNix) }
+            }
+        }
+        .RemoveContainer(name) => {
+            dialog(mut v, k, 420.0, "Remove $name?", "Stops the container and deletes it. Named volumes and the image stay on the server.") { mut v =>
+                actions(mut v, k) { mut v => button(mut v, "remove", k, .Danger, "", "Remove", true, .ContainerDo { name: name.clone(), verb: .Remove }) }
+            }
+        }
+        .AddContainer => {
+            dialog(mut v, k, 500.0, "Add container", "Pull an image and run it on the server with Docker.") { mut v =>
+                form_row(mut v, k, 0, "Name", "e.g. uptime-kuma", s.form.name, .Name)
+                form_row(mut v, k, 1, "Image", "e.g. louislam/uptime-kuma:1", s.form.image, .Image)
+                form_row(mut v, k, 2, "Ports", "host:container, e.g. 3001:3001", s.form.ports, .Ports)
+                form_row(mut v, k, 3, "Volumes", "/host/path:/container/path, comma separated", s.form.volumes, .Volumes)
+                form_row(mut v, k, 4, "Environment", "KEY=value, comma separated", s.form.env, .Env)
+                para(mut v, "hint", "Runs with --restart unless-stopped, so it comes back after a reboot. Not part of your NixOS config.", 12.0, ui.FACE_REGULAR, k.muted)
+                if s.form_error is .Some(e) { callout(mut v, "error", k, .Bad, "Can't add this container", e) }
+                actions(mut v, k) { mut v => button(mut v, "add", k, .Contrast, "", "Add", true, .SubmitAdd) }
+            }
+        }
+    }
+}
+
+fn form_row(mut v: ui.View<Msg>, k: Look, at: u64, label: str, hint: str, value: str, field: FormField) {
+    line(mut v, "label-$at", label, 12.0, ui.FACE_MEDIUM, k.text)
+    input(mut v, "add-$at", k, hint, value, 10.0) { move text => .Form { field, text: move text } }
+    v.on_key(.Enter, ui.Mods {}, .SubmitAdd)
+}
+
+fn actions(mut v: ui.View<Msg>, k: Look, body: |mut ui.View<Msg>| -> ()) {
+    v.row("actions", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { top: 8.0 } }) { mut v =>
+        gap_x(mut v, "gap")
+        button(mut v, "cancel", k, .Ghost, "", "Cancel", true, .CloseModal)
+        body(mut v)
+    }
+}
+
+/// A centred modal; Escape and a click outside close it.
+fn dialog(mut v: ui.View<Msg>, k: Look, w: f32, title: str, text: str, body: |mut ui.View<Msg>| -> ()) {
+    let scrim = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0, if k.dark { 0.5 } else { 0.3 })) })
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    v.stack("dialog", ui.Box { style: scrim, w: .Fill, h: .Fill }) { mut v =>
+        v.rect("backdrop", ui.Box { style: clear, w: .Fill, h: .Fill })
+        v.on_click(.CloseModal)
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+            v.row("middle", ui.Box { justify: .Center }) { mut v =>
+                let st = v.style(ui.Style {
+                    overlay: true, bg: .Some(ink(k.panel)), border_w: 1.0, border: .Some(ink(k.border_strong)), radius: 10.0, pad: ui.Insets.all(16.0)
+                    shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.35
+                })
+                v.col("panel", ui.Box { style: st, w: .Fixed { pt: w }, gap: 8.0 }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, .CloseModal)
+                    line(mut v, "title", title, 15.0, ui.FACE_SEMIBOLD, k.text)
+                    para(mut v, "text", text, 13.0, ui.FACE_REGULAR, k.muted)
+                    body(mut v)
+                }
+            }
+        }
+    }
+}

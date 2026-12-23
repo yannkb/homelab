@@ -1,0 +1,123 @@
+/// Sample data for headless scenes (`--scene NAME`), so the UI can be checked without a server.
+namespace homelab
+
+pub const SCENES: [str; 9] = ["overview", "services", "logs", "alerts", "power", "add", "offline", "nixos", "terminal"]
+
+fn wobble(i: u64, amp: f64, speed: f64) -> f64 { std.f64.sin(i.to_f64() * speed) * amp }
+
+fn demo_sample(i: u64) -> Result<Sample, str> {
+    let busy = (2000.0 + i.to_f64() * 120.0 + wobble(i, 60.0, 0.3)).to_u64()
+    let free = 6131712 - (wobble(i, 150000.0, 0.2) + 150000.0).to_u64()
+    let temp = (49000.0 + wobble(i, 2500.0, 0.15)).to_u64()
+    let rx = i * (900000 + (wobble(i, 600000.0, 0.4) + 600000.0).to_u64())
+    parse_sample("host=raspberrypi
+model=Raspberry Pi 4 Model B Rev 1.4
+os=NixOS 26.05 (Yarara)
+kernel=6.18.67
+uptime=${3389940 + i * 3}
+load=1.42 1.10 0.96
+nproc=4
+cpu=$busy 0 ${1000 + i * 40} ${100000 + i * 300} 10 0 0 0
+mem=7951360 $free 3975164 3975164
+temp=$temp
+disk=/ 31269437440 13781499904
+disk=/mnt/usb 1000185266176 923082424320
+disk=/mnt/usb1 1998309031936 1799200583680
+net=$rx ${i * 120000}
+failed=
+undervolt=0")
+}
+
+const DEMO_INVENTORY: str = r#"@@docker
+yes
+@@units
+aria2.service             loaded active running aria2 RPC download daemon
+ariang.service            loaded active running AriaNg static web UI for the aria2 daemon
+dbus-broker.service       loaded active running D-Bus System Message Bus
+docker-jellyfin.service   loaded active running docker-jellyfin.service
+docker.service            loaded active running Docker Application Container Engine
+smartd.service            loaded active running S.M.A.R.T. Daemon
+sshd.service              loaded active running SSH Daemon
+tailscaled.service        loaded active running Tailscale node agent
+usb-mount-watchdog.service loaded failed failed USB mount watchdog
+@@enabled
+@@containers
+{"Names":"jellyfin","Image":"jellyfin/jellyfin:10.11","State":"running","Status":"Up 41 minutes (healthy)","Ports":"0.0.0.0:8096->8096/tcp, [::]:8096->8096/tcp","HealthStatus":"healthy"}
+{"Names":"uptime-kuma","Image":"louislam/uptime-kuma:1","State":"exited","Status":"Exited (1) 2 hours ago","Ports":""}
+@@stats
+{"Name":"jellyfin","CPUPerc":"0.41%","MemUsage":"292.2MiB / 7.583GiB"}
+"#
+
+const DEMO_LOGS: str = r#"{"__REALTIME_TIMESTAMP":"1796515771000000","MESSAGE":"Device: /dev/sdb [SAT], 8 Currently unreadable (pending) sectors","PRIORITY":"4","SYSLOG_IDENTIFIER":"smartd"}
+{"__REALTIME_TIMESTAMP":"1796515778000000","MESSAGE":"Started docker-jellyfin.service.","PRIORITY":"6","SYSLOG_IDENTIFIER":"systemd"}
+{"__REALTIME_TIMESTAMP":"1796515785000000","MESSAGE":"Download complete: /mnt/usb/incoming/ubuntu-24.04.iso","PRIORITY":"6","SYSLOG_IDENTIFIER":"aria2"}
+{"__REALTIME_TIMESTAMP":"1796515792000000","MESSAGE":"mount /mnt/usb1 failed: wrong fs type, bad option, bad superblock on /dev/sda2","PRIORITY":"3","SYSLOG_IDENTIFIER":"usb-mount-watchdog"}
+{"__REALTIME_TIMESTAMP":"1796515799000000","MESSAGE":"Accepted publickey for pi from 100.64.0.2 port 51544 ssh2: ED25519","PRIORITY":"6","SYSLOG_IDENTIFIER":"sshd"}
+{"__REALTIME_TIMESTAMP":"1796515806000000","MESSAGE":"magicsock: derp-4 connected; connGen=1","PRIORITY":"6","SYSLOG_IDENTIFIER":"tailscaled"}
+{"__REALTIME_TIMESTAMP":"1796515813000000","MESSAGE":"usb 2-1: reset SuperSpeed USB device number 2 using xhci_hcd. A longer line, so that wrapping under the message column shows in the still as well as in the app.","PRIORITY":"4","SYSLOG_IDENTIFIER":"kernel"}"#
+
+const DEMO_NIXOS: str = "version=26.11.20261208.4d32be5 (Zokor)
+generation=6
+reboot=1
+flake=git+ssh://git@github.com/someone/pi-nixos?ref=main#raspberrypi
+ActiveState=inactive
+Result=success
+ExecMainStartTimestamp=@1797272131
+ExecMainExitTimestamp=@1797272140
+NextElapseUSecRealtime=@1797735536
+@@generations
+system-5-link 1797272773
+system-6-link 1797275151
+system-1-link 1793885130
+@@log
+building the system configuration...
+warning: Git tree is dirty
+activating the configuration...
+setting up /etc...
+Done. The new configuration is /nix/store/x-nixos-system-raspberrypi
+"
+
+const DEMO_TERM: str = "\x1b[1;32mpi@raspberrypi\x1b[0m:\x1b[1;34m~\x1b[0m$$ systemctl --failed\r
+  UNIT                       LOAD   ACTIVE SUB    DESCRIPTION\r
+\x1b[31m●\x1b[0m usb-mount-watchdog.service loaded \x1b[1;31mfailed failed\x1b[0m USB mount watchdog\r
+\r
+\x1b[7m reversed \x1b[0m \x1b[2mdim\x1b[0m \x1b[43;30m on yellow \x1b[0m \x1b[38;5;208m256 colours\x1b[0m wide: 界 é\r
+\x1b[1;32mpi@raspberrypi\x1b[0m:\x1b[1;34m~\x1b[0m$$ "
+
+/// Fills the state for scene `name`; false when there is no such scene.
+pub fn load_scene(mut s: State, name: str) -> bool {
+    let known = false
+    for x in SCENES { if x == name { known = true } }
+    if !known { return false }
+    if name == "offline" {
+        s.online = .Some(false)
+        s.failures = 3
+        s.last_error = .Some("ssh: connect to host 192.0.2.10 port 22: Operation timed out")
+        return true
+    }
+    for i in 0..60 { s.on_sample(demo_sample(i), (i + 1) * 3 * SECOND) }
+    s.on_inventory(.Ok(parse_inventory(DEMO_INVENTORY)))
+    if name == "services" || name == "add" { s.page = .Services }
+    if name == "add" { s.open_add() }
+    if name == "power" { s.modal = .Some(.Power) }
+    if name == "alerts" { s.page = .Alerts }
+    if name == "logs" {
+        s.page = .Logs
+        s.log_lines = parse_logs(.System, DEMO_LOGS, s.tz_offset)
+    }
+    if name == "nixos" {
+        s.page = .NixOS
+        s.nix = parse_nixos(DEMO_NIXOS).ok()
+        s.wall = 1797300000
+    }
+    if name == "terminal" {
+        s.page = .Terminal
+        let t = new_screen(s.term_rows, s.term_cols)
+        t.feed_str(DEMO_TERM)
+        s.term = .Some(move t)
+        s.term_alive = true
+        s.term_focused = true
+    }
+    s.outbox.clear()
+    true
+}

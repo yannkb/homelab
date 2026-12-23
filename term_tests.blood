@@ -1,0 +1,88 @@
+namespace homelab
+
+priv fn key_text(t: vt.Terminal, key: ui.KeyIn, mods: ui.Mods) -> str {
+    let .Some(ev) = term_key(key, mods) else { return "-" }
+    std.text.from_utf8_lossy(t.encode_key(ev, .None))
+}
+
+test "keys become the bytes an xterm sends" {
+    let t = new_screen(4, 20)
+    let none = ui.Mods {}
+    let ctrl = ui.Mods { ctrl: true }
+    let cmd = ui.Mods { cmd: true }
+    // Plain characters arrive as text, and ⌘ shortcuts stay with the app.
+    assert key_text(t, .Char { ch: 'a' }, none) == "-"
+    assert key_text(t, .Char { ch: 'v' }, cmd) == "-"
+    assert key_text(t, .Char { ch: 'c' }, ctrl) == "\x03"
+    assert key_text(t, .Enter, none) == "\r"
+    assert key_text(t, .Backspace, none) == "\x7f"
+    assert key_text(t, .Up, none) == "\x1b[A"
+    assert key_text(t, .Left, ctrl) == "\x1b[1;5D"
+    assert key_text(t, .Tab, ui.Mods { shift: true }) == "\x1b[Z"
+    assert key_text(t, .F { n: 5 }, none) == "\x1b[15~"
+    t.feed_str("\x1b[?1h")
+    assert key_text(t, .Up, none) == "\x1bOA"
+}
+
+test "run colours: bold brightens, reverse swaps, 256 colours resolve" {
+    let t = new_screen(2, 40)
+    t.feed_str("\x1b[31mred\x1b[0m \x1b[1;32mok\x1b[0m \x1b[7mrev\x1b[0m \x1b[38;5;231mw\x1b[0m")
+    let runs = t.snapshot().rows[0].runs.clone()
+    let ink: Vec<u32> = []
+    for r in runs { if !r.text.trim().is_empty() { ink.push(run_ink(t, r.style)) } }
+    assert ink[0] == 0xe06c75
+    assert ink[1] == 0xb5db96
+    assert ink[2] == TERM_BG
+    assert ink[3] == 0xffffff
+}
+
+test "typing returns to the live screen, and a dead session only takes Return" {
+    let s = State { host: "pi", term: .Some(new_screen(4, 20)), term_alive: true }
+    s.on_term_text("ls")
+    s.on_term_key(.Enter, ui.Mods {})
+    assert std.text.from_utf8_lossy(s.term_out) == "ls\r"
+    s.term_alive = false
+    s.on_term_text("x")
+    s.on_term_key(.Escape, ui.Mods {})
+    assert s.term_out.len() == 3 && !s.want_reconnect
+    s.on_term_key(.Enter, ui.Mods {})
+    assert s.want_reconnect
+}
+
+test "the grid follows the area" {
+    let s = State { host: "pi", cell_w: 8.0 }
+    s.term_layout(820.0, 360.0)
+    assert s.term_cols == 100 && s.term_rows == 20
+    s.term_layout(10.0, 10.0)
+    assert s.term_cols == 10 && s.term_rows == 4
+}
+
+test "the wheel scrolls by whole lines and keeps the rest" {
+    let s = State { host: "pi", term_alive: true }
+    let screen = new_screen(4, 20)
+    for i in 0..20 { screen.feed_str("line $i\r\n") }
+    s.term = .Some(move screen)
+    s.on_term_wheel(10.0)
+    assert (if s.term is .Some(t) { t.viewport_offset() } else { 99 }) == 0
+    s.on_term_wheel(10.0)
+    let up: u64 = if s.term is .Some(t) { t.viewport_offset() } else { 99 }
+    assert up == 1
+    s.on_term_text("x")
+    assert (if s.term is .Some(t) { t.viewport_offset() } else { 99 }) == 0
+}
+
+test "every scene loads" {
+    for name in SCENES {
+        let s = State { host: "pi" }
+        assert load_scene(mut s, name)
+        assert s.outbox.is_empty()
+    }
+    let s = State { host: "pi" }
+    assert !load_scene(mut s, "nope")
+}
+
+test "command outcomes" {
+    assert (outcome(0, std.bytes.of_str("hi"), std.bytes.of_str("warn")).ok() ?? "") == "hi"
+    assert outcome(255, std.bytes.of_str(""), std.bytes.of_str("a\nConnection closed\n\n")) is .Err(e) && e == "Connection closed"
+    assert outcome(3, std.bytes.of_str(""), std.bytes.of_str("")) is .Err(e) && e == "exited with status 3"
+}

@@ -1,0 +1,323 @@
+/// Talking to the server: every request is one `ssh` run over a shared, persistent connection
+/// (ControlMaster), so polls cost a few milliseconds after the first.
+///
+/// There are no threads. Each request is a child process whose pipes the window loop watches;
+/// `Backend.pump` reads what arrived and hands finished answers to the state. Requests run in
+/// lanes, one at a time per lane: polls, actions, and reads, so a long action (an image pull)
+/// never holds up the logs or the metrics.
+namespace homelab
+
+/// Pause after a poll ends. The loop looks once a second, so polls land about 3 s apart.
+const POLL_PAUSE: u64 = 2500000000
+/// Services and containers refresh every this many polls.
+const INVENTORY_EVERY: u64 = 4
+const LOG_LINES: u64 = 400
+
+pub extern service HlSys {
+    fn spawn(argv: [u8], mut out_fd: i32, mut err_fd: i32) -> i32 = "hl_spawn"
+    fn read(fd: i32, mut into: [u8]) -> i64 = "hl_read"
+    fn close(fd: i32) = "hl_close"
+    fn nonblock(fd: i32) = "hl_nonblock"
+    fn reap(pid: i32) -> i32 = "hl_reap"
+    fn kill(pid: i32) = "hl_kill"
+    fn start() -> i32 = "hl_start"
+    fn next_event(mut into: [u8]) -> u64 = "hl_next_event"
+    fn tray_set(look: u32, tip: [u8], menu: [u8]) = "hl_tray_set"
+    fn dark() -> u32 = "hl_dark"
+    fn activate() = "hl_activate"
+}
+
+@derive(Copy, Eq)
+enum Lane { Poll, Work, Read, Loose }
+
+/// What to do with a child's output once it exits.
+enum Task {
+    Sample
+    Services
+    Action { key: str, label: str }
+    Logs { seq: u64, src: LogSource }
+    Nix { seq: u64 }
+    /// Report a failure under this title; ignore success.
+    Report { title: str }
+    Ignore
+}
+
+struct Request { lane: Lane, task: Task, argv: Vec<str>, timeout_s: u64 }
+
+struct Child {
+    lane: Lane
+    task: Task
+    pid: i32
+    /// -1 once the stream ended.
+    out_fd: i32
+    err_fd: i32
+    out: std.bytes.Bytes
+    err: std.bytes.Bytes
+    started: u64
+    timeout_s: u64
+}
+
+pub struct Backend {
+    host: str
+    waiting: Vec<Request> = []
+    running: Vec<Child> = []
+    next_poll: u64 = 0
+    want_inventory: bool = true
+    polls: u64 = 0
+    /// Finished with, but the window loop may still watch them; see `Backend.close_done`.
+    done_fds: Vec<i32> = []
+    last_pump: u64 = 0
+}
+
+const SSH_OPTIONS: [str; 14] = [
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=5",
+    "-o", "ServerAliveInterval=5",
+    "-o", "ServerAliveCountMax=2",
+    "-o", "ControlMaster=auto",
+    "-o", "ControlPath=~/.ssh/homelab-%C",
+    "-o", "ControlPersist=120",
+]
+
+/// `ssh … host cmd`.
+pub fn ssh_argv(host: str, cmd: str) -> Vec<str> {
+    let a: Vec<str> = ["ssh"]
+    for o in SSH_OPTIONS { a.push(o.clone()) }
+    a.push(host.clone())
+    a.push(cmd.clone())
+    a
+}
+
+/// A whole script, run by `sh` whatever the login shell is.
+fn script_argv(host: str, script: str) -> Vec<str> { ssh_argv(host, "sh -c ${sh_quote(script)}") }
+
+fn no_quotes(s: str) -> str { s.replace("\"", "").replace("\\", "") }
+
+fn notify_argv(title: str, body: str) -> Vec<str> {
+    ["osascript", "-e", "display notification \"${no_quotes(body)}\" with title \"Homelab\" subtitle \"${no_quotes(title)}\""]
+}
+
+/// Kitty when it is installed, else Terminal.app.
+fn terminal_argv(host: str, kitty: bool) -> Vec<str> {
+    if kitty { return ["open", "-na", "kitty", "--args", "--title", "ssh $host", "ssh", host.clone()] }
+    ["osascript", "-e", "tell application \"Terminal\"\nactivate\ndo script \"ssh ${no_quotes(host)}\"\nend tell"]
+}
+
+pub fn Backend.submit(mut b: Backend, move job: Job, kitty: bool) {
+    match move job {
+        .Refresh { inventory } => {
+            b.next_poll = 0
+            if inventory { b.want_inventory = true }
+        }
+        .Action { key, label, cmd, timeout_s } => {
+            let argv = ssh_argv(b.host, cmd)
+            b.waiting.push(Request { lane: .Work, task: .Action { key: move key, label: move label }, argv: move argv, timeout_s })
+        }
+        .Logs { seq, src, level } => {
+            // An invalid name answers at once, through a command that only prints the reason.
+            let argv: Vec<str> = match log_command(src, level, LOG_LINES) {
+                .Ok(cmd) => ssh_argv(b.host, cmd)
+                .Err(e) => ["sh", "-c", "echo ${sh_quote(e)} >&2; exit 1"]
+            }
+            b.waiting.push(Request { lane: .Read, task: .Logs { seq, src: move src }, argv: move argv, timeout_s: 20 })
+        }
+        .Nix { seq } => {
+            let argv = script_argv(b.host, NIXOS_SCRIPT)
+            b.waiting.push(Request { lane: .Read, task: .Nix { seq }, argv: move argv, timeout_s: 20 })
+        }
+        .Notify { title, body } => b.waiting.push(Request { lane: .Loose, task: .Ignore, argv: notify_argv(title, body), timeout_s: 10 })
+        .ExternalTerminal => {
+            let argv = terminal_argv(b.host, kitty)
+            b.waiting.push(Request { lane: .Loose, task: .Report { title: "Couldn't open a terminal" }, argv: move argv, timeout_s: 20 })
+        }
+    }
+}
+
+fn Backend.lane_busy(b: Backend, lane: Lane) -> bool {
+    if lane == .Loose { return false }
+    for c in b.running { if c.lane == lane { return true } }
+    false
+}
+
+/// Descriptors to watch for output.
+pub fn Backend.fds(b: Backend) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for c in b.running {
+        if c.out_fd >= 0 { out.push(c.out_fd) }
+        if c.err_fd >= 0 { out.push(c.err_fd) }
+    }
+    out
+}
+
+/// Closes the descriptors of finished requests. Call it at the start of a turn, once the window
+/// loop has stopped watching them: a number reused any earlier would keep its old, ended watch.
+pub fn Backend.close_done(mut b: Backend) needs { HlSys } {
+    for fd in b.done_fds { HlSys.close(fd) }
+    b.done_fds.clear()
+}
+
+/// Starts what is due, reads what arrived, and applies finished answers to the state.
+/// Returns whether the state changed.
+pub fn Backend.pump(mut b: Backend, mut s: State) -> bool needs { HlSys } {
+    if s.now >= b.next_poll && !b.lane_busy(.Poll) {
+        let argv = script_argv(b.host, METRICS_SCRIPT)
+        b.waiting.push(Request { lane: .Poll, task: .Sample, argv: move argv, timeout_s: 12 })
+        // Set for real when this poll ends.
+        b.next_poll = std.u64.MAX
+    }
+    // An open menu or a sleeping Mac pauses this loop; that time doesn't count against a request.
+    let gap = monus(s.now, b.last_pump)
+    if b.last_pump > 0 && gap > 3 * SECOND { for i in 0..b.running.len() { b.running[i].started += gap } }
+    b.last_pump = s.now
+    let changed = b.launch(mut s)
+    let i: u64 = 0
+    while i < b.running.len() {
+        if b.running[i].out_fd >= 0 && drain(b.running[i].out_fd, mut b.running[i].out) {
+            b.done_fds.push(b.running[i].out_fd)
+            b.running[i].out_fd = -1
+        }
+        if b.running[i].err_fd >= 0 && drain(b.running[i].err_fd, mut b.running[i].err) {
+            b.done_fds.push(b.running[i].err_fd)
+            b.running[i].err_fd = -1
+        }
+        // The shared ssh master can keep stderr open, so the end is: stdout closed and exited.
+        let code: i32 = if b.running[i].out_fd < 0 { HlSys.reap(b.running[i].pid) } else { -1 }
+        let late = monus(s.now, b.running[i].started) > b.running[i].timeout_s * SECOND
+        if code < 0 && !late {
+            i += 1
+            continue
+        }
+        let c = (try b.running.remove(i)).ok()
+        if move c is .Some(child) {
+            if code < 0 { HlSys.kill(child.pid) }
+            if child.out_fd >= 0 { b.done_fds.push(child.out_fd) }
+            if child.err_fd >= 0 {
+                let _ = drain(child.err_fd, mut child.err)
+                b.done_fds.push(child.err_fd)
+            }
+            let res = if code < 0 { Result<str, str>.Err("timed out after ${child.timeout_s}s") } else { outcome(code, child.out, child.err) }
+            b.finish(mut s, move child.task, move res)
+            changed = true
+        }
+    }
+    if b.launch(mut s) { changed = true }
+    changed
+}
+
+/// Reads all that is waiting. True at the end of the stream.
+fn drain(fd: i32, mut into: std.bytes.Bytes) -> bool needs { HlSys } {
+    let chunk: [u8; 16384] = [0; 16384]
+    loop {
+        let n = HlSys.read(fd, mut chunk[0..16384])
+        if n == 0 { return true }
+        if n < 0 { return false }
+        into.push_bytes(chunk[0..n.to_u64()])
+    }
+}
+
+fn last_line(text: str) -> str {
+    let found = ""
+    for l in text.lines() { if !l.trim().is_empty() { found = l.trim() } }
+    found
+}
+
+/// The output, or the last thing the command said about why it failed.
+pub fn outcome(code: i32, out: [u8], err: [u8]) -> Result<str, str> {
+    let stdout = std.text.from_utf8_lossy(out)
+    if code == 0 { return .Ok(stdout) }
+    let msg = last_line(std.text.from_utf8_lossy(err))
+    if msg.is_empty() { msg = last_line(stdout) }
+    if msg.is_empty() { msg = "exited with status $code" }
+    .Err(msg)
+}
+
+/// Starts waiting requests whose lane is free, oldest first.
+fn Backend.launch(mut b: Backend, mut s: State) -> bool needs { HlSys } {
+    let changed = false
+    let i: u64 = 0
+    while i < b.waiting.len() {
+        if b.lane_busy(b.waiting[i].lane) {
+            i += 1
+            continue
+        }
+        let next = (try b.waiting.remove(i)).ok()
+        if move next is .Some(r) {
+            let words = std.bytes.Bytes.new()
+            for w in r.argv {
+                words.push_str(w)
+                words.push_byte(0)
+            }
+            let out_fd: i32 = -1
+            let err_fd: i32 = -1
+            let pid = HlSys.spawn(words.view_of(), mut out_fd, mut err_fd)
+            if pid <= 0 {
+                b.finish(mut s, move r.task, .Err("can't start ${r.argv[0]} (error ${0 - pid})"))
+                changed = true
+                continue
+            }
+            b.running.push(Child {
+                lane: r.lane, task: move r.task, pid, out_fd, err_fd
+                out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), started: s.now, timeout_s: r.timeout_s
+            })
+        }
+    }
+    changed
+}
+
+fn Backend.finish(mut b: Backend, mut s: State, move task: Task, move res: Result<str, str>) {
+    match move task {
+        .Sample => {
+            let parsed: Result<Sample, str> = match move res {
+                .Ok(out) => parse_sample(out)
+                .Err(e) => .Err(move e)
+            }
+            let ok = parsed.is_ok()
+            s.on_sample(move parsed, s.now)
+            if ok && (b.want_inventory || b.polls % INVENTORY_EVERY == 0) {
+                b.want_inventory = false
+                b.waiting.push(Request { lane: .Poll, task: .Services, argv: script_argv(b.host, SERVICES_SCRIPT), timeout_s: 20 })
+            } else if b.next_poll == std.u64.MAX {
+                b.next_poll = s.now + POLL_PAUSE
+            }
+            b.polls += 1
+        }
+        .Services => {
+            s.on_inventory(match move res {
+                .Ok(out) => .Ok(parse_inventory(out))
+                .Err(e) => .Err(move e)
+            })
+            // A refresh asked for meanwhile has already pulled the next poll forward.
+            if b.next_poll == std.u64.MAX { b.next_poll = s.now + POLL_PAUSE }
+        }
+        .Action { key, label } => {
+            b.next_poll = 0
+            b.want_inventory = true
+            s.on_action_done(key, label, move res)
+        }
+        .Logs { seq, src } => {
+            s.on_logs(seq, match move res {
+                .Ok(out) => .Ok(parse_logs(src, out, s.tz_offset))
+                .Err(e) => .Err(move e)
+            })
+        }
+        .Nix { seq } => {
+            s.on_nix(seq, match move res {
+                .Ok(out) => parse_nixos(out)
+                .Err(e) => .Err(move e)
+            })
+        }
+        .Report { title } => if move res is .Err(e) { s.toast(false, title, e) }
+        .Ignore => {}
+    }
+}
+
+/// Ends every child still running, so quitting leaves none behind.
+pub fn Backend.stop(mut b: Backend) needs { HlSys } {
+    for c in b.running {
+        HlSys.kill(c.pid)
+        if c.out_fd >= 0 { HlSys.close(c.out_fd) }
+        if c.err_fd >= 0 { HlSys.close(c.err_fd) }
+    }
+    b.running.clear()
+    b.close_done()
+}

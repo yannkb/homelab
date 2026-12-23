@@ -1,0 +1,248 @@
+/// Homelab: a small native dashboard for a server reached over SSH.
+///
+/// `HOMELAB_HOST` picks the SSH host (default `jellypi`, from `~/.ssh/config`).
+/// Stills: `homelab --headless-daemon --snap out.png --scene services [--light]` (sample data).
+/// Without `--scene`, `--page logs` takes the still from the live server after nine seconds.
+/// `ui`'s native host reads `--headless-daemon` itself and renders offscreen.
+namespace homelab
+
+const WINDOW: ui.app.Main = ui.app.MAIN
+
+fn spec(s: State) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(1120.0, 760.0), min: .Some(ui.app.Size.new(860.0, 560.0)), visible: s.window_open, close: .Ask }
+        theme: s.look().theme()
+        capacity: 4096
+    }
+}
+
+/// Draws one scene without a window or a server and writes it as a PNG.
+fn snap(path: str, scene: str, light: bool) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let s = State { host: "jellypi", dark: !light }
+    s.fit_term()
+    if !load_scene(mut s, scene) {
+        std.sys.Stdio.eprintln("no scene named $scene")
+        return 2
+    }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    // The default idle wait is a minute; a still has no events to wait for.
+    r.set_idle_wait_ms(1)
+    let turns: u64 = 0
+    let ok = false
+    while turns < 60 && r.next(mut s, |s, mut sh| sh.window_with(WINDOW, "Homelab", spec(s)), |_, s, mut v| draw(s, mut v), |mut s, move m, mut c| update(mut s, move m, mut c)) {
+        turns += 1
+        if turns == 2 {
+            r.with_window(WINDOW) { mut w => s.cell_w = w.measure_text("0", TERM_FONT, ui.FACE_MONO, "") }
+            r.invalidate_all()
+        }
+        if turns == 40 {
+            r.with_window(WINDOW) { mut w => ok = w.screenshot(path) }
+            break
+        }
+    }
+    if !ok { std.sys.Stdio.eprintln("no still after $turns turns, ${r.open_error_count()} open errors") }
+    if ok { 0 } else { 1 }
+}
+
+/// Whether the logs or the NixOS output, whichever page shows, is at its newest line; with `jump`,
+/// goes there first.
+fn at_tail(mut r: ui.app.Runner<ui.app.Main, Msg>, s: State, jump: bool) -> bool {
+    let .Some(ix) = r.find_slot(WINDOW) else { return true }
+    let id = if s.page == .NixOS { nix_scroll_id() } else { log_scroll_id() }
+    let there = true
+    let leased = r.take_slot(ix)
+    if move leased is .Some(lease) {
+        let slot = move lease
+        if slot.session.scene.scroll_range_for(id.bits) is .Some(range) {
+            if jump { let _ = slot.session.scene.eph.scroll_by(id, range.most, range.most, slot.session.scene.now_ns) }
+            there = slot.session.scene.scroll_of(id) >= range.most - 4.0
+        }
+        r.restore_slot(ix, move slot)
+    }
+    there
+}
+
+/// The app itself. With `still` set, it stops after a few seconds and saves a picture of `page`,
+/// to check the live app offscreen.
+fn run(host: str, home: str, kitty: bool, still: str, page: Page) -> u8 needs { ui.WindowHost, HlSys, pty.PtySys, std.os.Libc, std.sys.Clock } {
+    let s = State { host: host.clone(), kitty, dark: HlSys.dark() == 1, now: std.sys.Clock.now() }
+    s.tz_offset = (try std.sys.Clock.zone_offset(std.sys.Clock.wall())).ok() ?? 0
+    let begun = s.now
+    let backend = Backend { host: host.clone() }
+    let session = Session {}
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    // Closing the window keeps the app in the menu bar.
+    r.set_quit_policy(.Explicit)
+    let events: i32 = -1
+    let shown = ""
+    let jump = false
+    let composing = false
+    let asked: u64 = 0
+    let code: u8 = 0
+    while r.next(mut s, |s, mut sh| declare(s, mut sh), |_, s, mut v| draw(s, mut v), |mut s, move m, mut c| update(mut s, move m, mut c)) {
+        backend.close_done()
+        s.now = std.sys.Clock.now()
+        s.wall = std.sys.Clock.wall().ns / 1000000000
+        let changed = false
+        if events < 0 {
+            // The app object exists once the first window does.
+            r.with_window(WINDOW) { mut w =>
+                let cell = w.measure_text("0000000000", TERM_FONT, ui.FACE_MONO, "") / 10.0
+                if cell > 0.0 { s.cell_w = cell }
+            }
+            s.fit_term()
+            if still.is_empty() { events = HlSys.start() } else { events = 0 }
+            s.go(page)
+            changed = true
+        }
+        if still.is_empty() {
+            let buf: [u8; 512] = [0; 512]
+            loop {
+                let n = HlSys.next_event(mut buf[0..512])
+                if n == 0 { break }
+                s.on_event(std.text.from_utf8_lossy(buf[0..n]))
+                changed = true
+            }
+        }
+        if s.quit { break }
+        if s.want_theme {
+            s.want_theme = false
+            s.dark = HlSys.dark() == 1
+        }
+
+        if s.want_paste {
+            s.want_paste = false
+            let text = ""
+            r.with_window(WINDOW) { mut w => text = w.clipboard_read() ?? "" }
+            s.on_term_paste(text)
+        }
+        if s.want_copy is .Some(text) {
+            let ok = false
+            r.with_window(WINDOW) { mut w => ok = w.clipboard_write(text) }
+            s.toast(ok, if ok { "Copied" } else { "Couldn't copy" }, "")
+            s.want_copy = .None
+            changed = true
+        }
+
+        // Jobs queued by the answers below go out on the same turn.
+        for _ in 0..2 {
+            let jobs = std.mem.take(mut s.outbox)
+            for j in jobs { backend.submit(j.clone(), kitty) }
+            if backend.pump(mut s) { changed = true }
+        }
+
+        // After the jobs, so that none of them reuses the descriptor of a session that ends here.
+        if s.want_reconnect && session.is_open() {
+            // The new session starts next turn, once the old descriptor is no longer watched.
+            session.stop()
+            changed = true
+        } else {
+            if s.want_reconnect || (s.want_term && !s.term_alive) {
+                session.start(mut s, home)
+                changed = true
+            }
+            s.want_term = false
+            s.want_reconnect = false
+        }
+        if session.pump(mut s) { changed = true }
+        // Without an input cursor, macOS doesn't compose Option characters (| ~ {} on French keys).
+        let typing = s.term_focused && s.page == .Terminal
+        if typing || composing {
+            let at = if typing { s.term_ime() } else { ui.ImeCursor.inactive() }
+            r.with_window(WINDOW) { mut w => let _ = w.set_ime_cursor(at) }
+            composing = typing
+        }
+
+        // New lines are laid out on the next turn; follow them only when the view was at the end.
+        if jump {
+            jump = false
+            let _ = at_tail(mut r, s, true)
+            r.invalidate(WINDOW)
+        }
+        if s.want_bottom {
+            s.want_bottom = false
+            jump = at_tail(mut r, s, false)
+        }
+        // Focus needs the terminal drawn, which may take a turn or two.
+        if s.want_term_focus && s.window_open {
+            if s.term_focused || s.page != .Terminal || asked > 20 {
+                s.want_term_focus = false
+                asked = 0
+            } else {
+                asked += 1
+                let _ = r.send(mut s, WINDOW, .FocusTerm, |mut s, move m, mut c| update(mut s, move m, mut c))
+                changed = true
+            }
+        }
+
+        if still.is_empty() {
+            let menu = s.tray_menu()
+            let tip = "Homelab · ${s.status_text()}"
+            let sig = "${s.tray_look()}$tip$menu"
+            if sig != shown {
+                HlSys.tray_set(s.tray_look(), tip, menu)
+                shown = move sig
+            }
+            if s.want_activate { HlSys.activate() }
+        }
+        s.want_activate = false
+
+        s.watch = backend.fds()
+        if session.fd() is .Some(fd) { s.watch.push(fd) }
+        if events > 0 { s.watch.push(events) }
+        if changed { r.invalidate_all() }
+
+        if !still.is_empty() && s.now - begun > 9 * SECOND {
+            let ok = false
+            r.with_window(WINDOW) { mut w => ok = w.screenshot(still) }
+            code = if ok { 0 } else { 1 }
+            break
+        }
+    }
+    Session.end(move session)
+    backend.stop()
+    code
+}
+
+fn declare(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(WINDOW, "Homelab", spec(s))
+    sh.on_close(.CloseWindow)
+    sh.on_change { info => .Resized(info) }
+    // Starts polls that are due, ends late jobs, and keeps "5s ago" current.
+    sh.every("tick", std.time.Duration { ns: 1000000000 }, .Wake)
+    // The rest of a large paste.
+    if s.term_alive && s.term_out.len() > 0 { sh.every("flush", std.time.Duration { ns: 10000000 }, .Wake) }
+    for fd in s.watch { sh.fd(fd, .Wake) }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemFs, std.sys.FsSys, std.sys.Clock.Live, std.os.Libc, pty.PtySys, HlSys } {
+        let args: Vec<str> = std.os.args()
+        let path = ""
+        let scene = ""
+        let page: Page = .Overview
+        let light = false
+        let offscreen = false
+        for i in 0..args.len() {
+            let value = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+            match args[i] {
+                "--headless-daemon" => offscreen = true
+                "--light" => light = true
+                "--snap" => path = move value
+                "--scene" => scene = move value
+                "--page" => for p in PAGES { if p.title().lower() == value { page = p } }
+                _ => {}
+            }
+        }
+        if !path.is_empty() && !offscreen {
+            std.sys.Stdio.eprintln("--snap needs --headless-daemon")
+            return 2
+        }
+        if !scene.is_empty() { return snap(path, scene, light) }
+        let host = (std.sys.Env.var("HOMELAB_HOST") ?? "").trim()
+        let kitty = (try std.sys.Fs.exists("/Applications/kitty.app")).ok() ?? false
+        run(if host.is_empty() { "jellypi" } else { host }, std.sys.Env.var("HOME") ?? "/", kitty, path, page)
+    }
+}

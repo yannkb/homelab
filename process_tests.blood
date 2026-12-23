@@ -1,0 +1,57 @@
+/// Runs real local child processes through the job runner and the terminal session.
+namespace homelab
+
+test "finished requests give their descriptors back" {
+    provide { HlSys, std.sys.Clock.Live } {
+        let s = State { host: "pi" }
+        let b = Backend { host: "pi", next_poll: std.u64.MAX }
+        let highest: i32 = 0
+        for i in 0..120 {
+            b.waiting.push(Request { lane: .Work, task: .Report { title: "t$i" }, argv: ["sh", "-c", "echo no >&2; exit 3"], timeout_s: 10 })
+            let turns: u64 = 0
+            while (b.waiting.len() > 0 || b.running.len() > 0) && turns < 5000 {
+                b.close_done()
+                s.now = std.sys.Clock.now()
+                let _ = b.pump(mut s)
+                for fd in b.fds() { highest = std.num.max<i32>(highest, fd) }
+                std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+                turns += 1
+            }
+        }
+        let title = s.toasts[s.toasts.len() - 1].title.clone()
+        assert title == "t119"
+        assert highest > 0 && highest < 100
+        b.stop()
+    }
+}
+
+test "a paste larger than the terminal's buffer goes through" {
+    provide { HlSys, pty.PtySys, std.os.Libc, std.sys.Clock.Live } {
+        let s = State { host: "pi" }
+        s.fit_term()
+        let x = Session {}
+        // Echoes everything back, then reports the byte count.
+        x.open(mut s, "sh", ["-c", "stty raw -echo; echo ready; head -c 300000 | tee /dev/tty | wc -c; sleep 5"], "/")
+        let sent = false
+        let done = false
+        for _ in 0..5000 {
+            let _ = x.pump(mut s)
+            let text = s.term_text()
+            if !sent && text.contains("ready") {
+                sent = true
+                s.on_term_text("x".repeat(300000))
+            }
+            if text.contains("300000") { done = true; break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+        }
+        assert sent && done
+        assert s.term_out.len() == 0
+        Session.end(move x)
+    }
+}
+
+fn State.term_text(s: State) -> str {
+    let out = ""
+    if s.term is .Some(t) { for r in t.snapshot().rows { for run in r.runs { out = "$out${run.text}" } } }
+    out
+}

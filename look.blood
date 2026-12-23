@@ -1,0 +1,257 @@
+/// Shared look: colours, text, buttons, cards and other small building blocks.
+namespace homelab
+
+/// Colours as 0xRRGGBB, one set per system appearance.
+@derive(Copy)
+pub struct Look {
+    dark: bool
+    bg: u32
+    nav: u32
+    panel: u32
+    hover: u32
+    border: u32
+    border_strong: u32
+    track: u32
+    text: u32
+    muted: u32
+    faint: u32
+    good: u32
+    warn: u32
+    warn_bg: u32
+    warn_border: u32
+    bad: u32
+    bad_bg: u32
+    bad_border: u32
+    good_bg: u32
+    good_border: u32
+    blue: u32
+    contrast: u32
+    on_contrast: u32
+    danger: u32
+}
+
+const DARK: Look = Look {
+    dark: true, bg: 0x121314, nav: 0x191a1b, panel: 0x1c1d20, hover: 0x27282b, border: 0x28292c, border_strong: 0x3a3b3f
+    track: 0x303033, text: 0xf1f2f3, muted: 0xa0a1a6, faint: 0x6c6d73, good: 0x5dc879, warn: 0xdfa11a, warn_bg: 0x382c15
+    warn_border: 0x5e4205, bad: 0xff847d, bad_bg: 0x3a1d1c, bad_border: 0x6a2b28, good_bg: 0x182b1e, good_border: 0x245233
+    blue: 0x4392f7, contrast: 0xf1f2f3, on_contrast: 0x17181a, danger: 0xc93a35
+}
+
+const LIGHT: Look = Look {
+    dark: false, bg: 0xf0f0f1, nav: 0xe4e4e6, panel: 0xffffff, hover: 0xededef, border: 0xe3e3e6, border_strong: 0xcbcbd0
+    track: 0xe4e4e7, text: 0x1a1b1e, muted: 0x66676d, faint: 0x8d8e94, good: 0x23994a, warn: 0xa96f00, warn_bg: 0xfff5dc
+    warn_border: 0xedd08c, bad: 0xcb3029, bad_bg: 0xffeceb, bad_border: 0xf2b8b4, good_bg: 0xe9f7ed, good_border: 0xb0dcbd
+    blue: 0x1f6fd6, contrast: 0x1a1b1e, on_contrast: 0xffffff, danger: 0xc93a35
+}
+
+pub fn State.look(s: State) -> Look { if s.dark { DARK } else { LIGHT } }
+
+fn Look.theme(k: Look) -> ui.tokens.Theme { if k.dark { .Dark } else { .Light } }
+
+fn ink(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+/// What a status means.
+@derive(Copy, Eq)
+pub enum Tone { Good, Warn, Bad, Idle }
+
+fn Look.tone(k: Look, t: Tone) -> u32 {
+    match t {
+        .Good => k.good
+        .Warn => k.warn
+        .Bad => k.bad
+        .Idle => k.faint
+    }
+}
+
+// ---------------------------------------------------------------- text
+
+/// One line, as wide as its text.
+fn line<M>(mut v: ui.View<M>, key: str, text: str, size: f32, face: u8, color: u32) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(ink(color)) })
+    v.text_box(key, text, .Hug, .Fixed { pt: line_h(size) }, st)
+}
+
+/// One line that takes the remaining width and ends in "…" when it doesn't fit.
+fn fill_line<M>(mut v: ui.View<M>, key: str, text: str, size: f32, face: u8, color: u32) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(ink(color)) })
+    v.text_box(key, text, .Fill, .Fixed { pt: line_h(size) }, st)
+}
+
+/// Wraps over as many lines as it needs.
+fn para<M>(mut v: ui.View<M>, key: str, text: str, size: f32, face: u8, color: u32) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(ink(color)) })
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+fn line_h(size: f32) -> f32 { (size * 1.4).ceil() }
+
+fn muted<M>(mut v: ui.View<M>, key: str, text: str, k: Look) { line(mut v, key, text, 12.0, ui.FACE_REGULAR, k.muted) }
+
+// ---------------------------------------------------------------- shapes
+
+fn dot<M>(mut v: ui.View<M>, key: str, k: Look, t: Tone) {
+    let st = v.style(ui.Style { bg: .Some(ink(k.tone(t))), radius: 4.0 })
+    v.rect(key, ui.Box { style: st, w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 } })
+}
+
+fn rule<M>(mut v: ui.View<M>, key: str, k: Look) {
+    let st = v.style(ui.Style { bg: .Some(ink(k.border)) })
+    v.rect(key, ui.Box { style: st, h: .Fixed { pt: 1.0 } })
+}
+
+fn gap_x<M>(mut v: ui.View<M>, key: str) { v.spacer(key, .Fill, .Fixed { pt: 0.0 }) }
+
+/// A raised surface with a hairline border.
+fn card_box<M>(mut v: ui.View<M>, k: Look, w: ui.Sizing, pad: f32, gap: f32) -> ui.Box {
+    let st = v.style(ui.Style {
+        bg: .Some(ink(k.panel)), border_w: 1.0, border: .Some(ink(k.border)), radius: 8.0, pad: ui.Insets.all(pad), clip_children: true
+    })
+    ui.Box { style: st, w, gap }
+}
+
+/// A row that centres its children vertically.
+fn mid(gap: f32) -> ui.Box { ui.Box { gap, align: .Center } }
+
+/// A horizontal usage bar, coloured by how full it is.
+fn bar<M>(mut v: ui.View<M>, key: str, k: Look, width: f32, pct: f32, warn: f32, crit: f32) {
+    let tone: Tone = if pct >= crit { .Bad } else if pct >= warn { .Warn } else { .Good }
+    let track = v.style(ui.Style { bg: .Some(ink(k.track)), radius: 3.0 })
+    let full = v.style(ui.Style { bg: .Some(ink(k.tone(tone))), radius: 3.0 })
+    v.stack(key, ui.Box { style: track, w: .Fixed { pt: width }, h: .Fixed { pt: 6.0 } }) { mut v =>
+        v.rect("full", ui.Box { style: full, w: .Fixed { pt: width * clamp_f32(pct / 100.0, 0.0, 1.0) }, h: .Fixed { pt: 6.0 } })
+    }
+}
+
+/// A centred placeholder for empty or loading states.
+fn empty<M>(mut v: ui.View<M>, key: str, k: Look, title: str, detail: str) {
+    v.col(key, ui.Box { gap: 6.0, pad: ui.Insets.xy(20.0, 40.0), align: .Center }) { mut v =>
+        line(mut v, "title", title, 14.0, ui.FACE_MEDIUM, k.text)
+        let st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center), color: .Some(ink(k.muted)) })
+        if !detail.is_empty() { v.text_box("detail", detail, .Fill, .Hug, st) }
+    }
+}
+
+/// A tinted message box.
+fn callout<M>(mut v: ui.View<M>, key: str, k: Look, t: Tone, title: str, detail: str) {
+    let (bg, border) = match t {
+        .Good => (k.good_bg, k.good_border)
+        .Warn => (k.warn_bg, k.warn_border)
+        .Bad => (k.bad_bg, k.bad_border)
+        .Idle => (k.panel, k.border)
+    }
+    let st = v.style(ui.Style { bg: .Some(ink(bg)), border_w: 1.0, border: .Some(ink(border)), radius: 8.0, pad: ui.Insets.xy(16.0, 12.0) })
+    v.row(key, ui.Box { style: st, gap: 10.0 }) { mut v =>
+        let symbol = if t == .Good { "checkmark.circle" } else { "exclamationmark.triangle" }
+        icon(mut v, "icon", symbol, 16.0, k.tone(t))
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            para(mut v, "title", title, 13.0, ui.FACE_MEDIUM, k.tone(t))
+            if !detail.is_empty() { para(mut v, "detail", detail, 12.0, ui.FACE_REGULAR, k.text) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- icons and buttons
+
+fn icon<M>(mut v: ui.View<M>, key: str, symbol: str, size: f32, color: u32) {
+    v.system_symbol(key, symbol, size, size * 0.85, ui.FACE_REGULAR, .Color { color: ink(color) })
+}
+
+/// A square button showing an SF Symbol; `help` names it and shows as a tooltip under the pointer.
+fn icon_button<M>(mut v: ui.View<M>, key: str, k: Look, symbol: str, help: str, enabled: bool, move msg: M) {
+    let side: f32 = 28.0
+    v.stack(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side } }) { mut v =>
+        let id = v.scope_id().child("hit")
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0), bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(k.hover)), pressed_bg: .Some(ink(k.border_strong))
+            radius: 6.0, focus_for: id
+        })
+        let off = v.style(ui.Style { pad: ui.Insets.all(6.0), opacity: if enabled { 1.0 } else { 0.35 } })
+        if enabled {
+            v.button_box("hit", help, .Fill, .Fill, st, move msg)
+        } else {
+            // Not a button, but it still takes the pointer so the tooltip can say why.
+            v.col("hit", ui.Box { h: .Fill }) { mut v => v.describe(ui.DISABLED, help) }
+            v.on_input { move _e => ui.Reply<M>.Pass }
+        }
+        v.col("art", ui.Box { style: off, h: .Fill }) { mut v => icon(mut v, "icon", symbol, 16.0, k.muted) }
+        v.decorative()
+        if v.is_hovered(id) {
+            let w = help.str_width().to_f32() * 6.4 + 18.0
+            // Buttons sit near the right edge, so the tip grows to the left.
+            let at = side - w
+            let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+            v.stack("tip", ui.Box { style: layer, w: .Fixed { pt: side }, h: .Fixed { pt: side } }) { mut v =>
+                let _ = v.paint_rect(.{ at: ui.Rect.new(at, side + 4.0, w, 22.0), fill: ink(k.hover), radius: 5.0, border_w: 1.0, border_color: ink(k.border_strong) })
+                let _ = v.paint_text(help, .{ at: ui.Rect.new(at, side + 8.0, w, 14.0), color: ink(k.text), font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center) })
+            }
+            v.decorative()
+        }
+    }
+}
+
+@derive(Copy, Eq)
+enum Kind { Ghost, Neutral, Contrast, Danger }
+
+fn button_w(label: str, lead: bool) -> f32 { label.str_width().to_f32() * 7.4 + 26.0 + if lead { 20.0 } else { 0.0 } }
+
+/// A text button, with an optional leading symbol ("" for none).
+fn button<M>(mut v: ui.View<M>, key: str, k: Look, kind: Kind, symbol: str, label: str, enabled: bool, move msg: M) {
+    let (bg, over, fg): (u32, u32, u32) = match kind {
+        .Ghost => (k.panel, k.hover, k.text)
+        .Neutral => (k.hover, k.border_strong, k.text)
+        .Contrast => (k.contrast, k.muted, k.on_contrast)
+        .Danger => (k.danger, k.bad, 0xffffff)
+    }
+    let w = button_w(label, !symbol.is_empty())
+    let fade: f32 = if enabled { 1.0 } else { 0.4 }
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 } }) { mut v =>
+        let id = v.scope_id().child("hit")
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0), bg: .Some(ink(bg)), hover_bg: .Some(ink(over)), pressed_bg: .Some(ink(over)), radius: 6.0, focus_for: id
+        })
+        let still = v.style(ui.Style { bg: .Some(ink(bg)), radius: 6.0, opacity: fade })
+        if enabled { v.button_box("hit", label, .Fill, .Fill, st, move msg) } else { v.rect("hit", ui.Box { style: still, h: .Fill }) }
+        let words = v.style(ui.Style { opacity: fade })
+        v.row("words", ui.Box { style: words, h: .Fill, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+            if !symbol.is_empty() { icon(mut v, "icon", symbol, 14.0, fg) }
+            line(mut v, "label", label, 13.0, ui.FACE_MEDIUM, fg)
+        }
+        v.decorative()
+    }
+}
+
+/// A row of exclusive choices, each `cell` points wide.
+fn segments<M>(mut v: ui.View<M>, key: str, k: Look, labels: Vec<str>, choice: u64, cell: f32, pick: |u64| -> M) {
+    let st = v.style(ui.Style { bg: .Some(ink(k.bg)), border_w: 1.0, border: .Some(ink(k.border)), radius: 6.0 })
+    let w = cell * labels.len().to_f32()
+    v.row(key, ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 } }) { mut v =>
+        for i in 0..labels.len() {
+            let on = i == choice
+            let one = v.style(ui.Style {
+                font: ui.Font.aligned(13.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Center)
+                bg: .Some(ink(if on { k.hover } else { k.bg })), hover_bg: .Some(ink(k.hover))
+                color: .Some(ink(if on { k.text } else { k.muted })), radius: 6.0, pad: ui.Insets.xy(4.0, 5.0)
+            })
+            v.button_box("seg-$i", labels[i], .Fixed { pt: cell }, .Fixed { pt: 28.0 }, one, pick(i))
+        }
+    }
+}
+
+/// Label and value at the two ends of a line, with an optional status dot.
+fn kv<M>(mut v: ui.View<M>, key: str, k: Look, name: str, value: str, tone: Option<Tone>) {
+    v.row(key, mid(6.0)) { mut v =>
+        line(mut v, "name", name, 13.0, ui.FACE_REGULAR, k.muted)
+        gap_x(mut v, "gap")
+        if tone is .Some(t) { dot(mut v, "dot", k, t) }
+        line(mut v, "value", value, 13.0, ui.FACE_REGULAR, k.text)
+    }
+}
+
+/// A page heading with an optional muted note at the right.
+fn heading<M>(mut v: ui.View<M>, key: str, k: Look, title: str, note: str) {
+    v.row(key, mid(8.0)) { mut v =>
+        line(mut v, "title", title, 14.0, ui.FACE_MEDIUM, k.text)
+        gap_x(mut v, "gap")
+        if !note.is_empty() { muted(mut v, "note", note, k) }
+    }
+}
