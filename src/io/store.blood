@@ -1,0 +1,64 @@
+/// The app's files, in `~/Library/Application Support/Homelab`: `settings.json`, and one history
+/// file per server with a line per minute.
+namespace homelab
+
+pub fn store_dir(home: str) -> str { "$home/Library/Application Support/Homelab" }
+
+fn history_path(dir: str, host: str) -> str {
+    // Capitals too: the disk usually takes `nas` and `NAS` for the same file.
+    let name = ""
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || std.text.is_ascii_digit(b) || b == '-' || b == '.'
+        name = if plain { "$name${host[i..i + 1]}" } else { "${name}_$b" }
+    }
+    "$dir/history-$name.txt"
+}
+
+/// The saved settings. A missing file is a first run. One that can't be read gives the defaults and
+/// an error; with `keeps`, it is also set aside as `settings.json.bad`.
+pub fn load_settings(dir: str, keeps: bool) -> (Settings, Option<str>) needs { std.sys.Fs } {
+    let path = "$dir/settings.json"
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) { return (Settings {}, .None) }
+    if (try std.sys.Fs.read_text(path)).ok() is .Some(text) && (try std.json.decode<Settings>(text)).ok() is .Some(found) {
+        let x = found.clone()
+        x.limits.tidy()
+        return (x, .None)
+    }
+    if keeps { let _ = try std.sys.Fs.rename(path, "$path.bad") }
+    (Settings {}, .Some("The defaults are back. The old file is settings.json.bad."))
+}
+
+pub fn save_settings(dir: str, x: Settings) -> bool needs { std.sys.Fs } {
+    let text = std.json.encode(x)
+    (try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir/settings.json", std.bytes.of_str(text))?
+    }).is_ok()
+}
+
+/// The last week of one server. With `trim`, older lines also leave the file.
+pub fn load_history(dir: str, host: str, wall: i64, trim: bool) -> History needs { std.sys.Fs } {
+    let path = history_path(dir, host)
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    let h = History { minutes: parse_history(text, wall) }
+    if trim && h.minutes.len() < text.lines().len() {
+        let out = std.bytes.Bytes.new()
+        for m in h.minutes { out.push_str(m.line()) }
+        let _ = try std.sys.Fs.write_atomic(path, out.view_of())
+    }
+    h
+}
+
+fn append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+}
+
+pub fn append_history(dir: str, r: Record) -> bool needs { std.sys.Fs } {
+    (try {
+        std.sys.Fs.make_dir_all(dir)?
+        append(history_path(dir, r.host), r.minute.line())?
+    }).is_ok()
+}

@@ -1,0 +1,228 @@
+/// Several servers in one state: switching, routing answers, snoozes, history and web pages.
+namespace homelab
+
+priv fn sample(more: str) -> Result<Sample, str> { parse_sample("cpu=1 2 3 4\nmem=10 5 0 0\n$more") }
+
+priv fn pair() -> State {
+    let s = State.new(["a", "b"])
+    s.wall = 1000000
+    s.on_sample(0, sample(""), SECOND)
+    s.on_sample(1, sample(""), SECOND)
+    s
+}
+
+test "the server list takes valid, new names and keeps one" {
+    let s = State.new([])
+    assert s.servers.len() == 1 && s.here().host == "jellypi"
+    for bad in ["-oProxyCommand=x", "a b", "", "jellypi"] {
+        s.new_host = bad.clone()
+        s.add_server()
+        assert s.servers.len() == 1 && s.form_error.is_some() && !s.want_save
+    }
+    s.new_host = " pi@10.0.0.2 "
+    s.add_server()
+    assert s.here().host == "pi@10.0.0.2" && s.want_save && s.form_error.is_none()
+    s.remove_server(s.servers[1].id.clone())
+    assert s.here().host == "jellypi"
+    s.remove_server(s.servers[0].id.clone())
+    assert s.servers.len() == 1
+}
+
+test "removing another server keeps the one on screen" {
+    let s = State.new(["a", "b", "c"])
+    s.select(3)
+    s.remove_server(1)
+    assert s.here().host == "c" && s.index_of(1).is_none() && s.index_of(3) == .Some(1)
+}
+
+test "switching closes a dialog, so it can't act on the other server" {
+    let s = pair()
+    s.modal = .Some(.Power)
+    s.select(2)
+    assert s.modal.is_none() && s.at == 1
+    s.do_power(.Reboot)
+    assert s.servers[1].power.is_some() && s.servers[0].power.is_none()
+    assert s.outbox[s.outbox.len() - 1].to == 2
+}
+
+test "answers reach the server they are about" {
+    let s = pair()
+    s.unit_action("x.service", .Restart)
+    s.select(2)
+    assert s.servers[0].busy.len() == 1 && s.here().busy.len() == 0
+    s.on_action_done(0, "unit:x.service", "Restarted x", .Ok(""))
+    assert s.servers[0].busy.len() == 0 && s.toasts[0].title == "a: Restarted x"
+    // The add form belongs to the server on screen.
+    s.on_action_done(0, "add", "Added web", .Err("no"))
+    assert s.modal.is_none()
+    s.on_sample(0, .Err("x"), 2 * SECOND)
+    s.on_sample(0, .Err("x"), 3 * SECOND)
+    assert !s.servers[0].is_online() && s.is_online()
+    assert s.tray_look() == 2 && s.summary() == "1 of 2 servers online"
+    assert s.tray_menu().contains("server:1\ta · Offline") && s.tray_menu().contains("alerts\t● a: Server unreachable")
+}
+
+test "logs of the previous server are dropped" {
+    let s = pair()
+    s.show_logs(.Unit("x.service"))
+    let asked = s.log_seq
+    s.select(2)
+    assert s.log_src == .System && s.log_loading
+    s.on_logs(asked, .Ok([LogLine { time: "", source: "", message: "old", priority: 6 }]))
+    assert s.log_lines.is_empty()
+}
+
+test "a snooze hides one alert on one server until its time" {
+    let s = pair()
+    let hot = "temp=72000"
+    s.on_sample(0, sample(hot), 2 * SECOND)
+    s.on_sample(1, sample(hot), 2 * SECOND)
+    assert s.alert_count() == 2 && s.outbox.len() == 2
+    s.snooze(1, "temp", 3600)
+    assert s.servers[0].alerts.is_empty() && s.servers[1].alerts.len() == 1 && s.want_save
+    s.on_sample(0, sample(hot), 3 * SECOND)
+    // Hidden isn't cleared, and nothing new was announced.
+    assert s.alert_log.len() == 2 && s.outbox.len() == 2
+    // It fires again, with a banner, once the time is up.
+    s.wall += 3601
+    s.on_sample(0, sample(hot), 4 * SECOND)
+    assert s.servers[0].alerts.len() == 1 && s.outbox.len() == 3
+}
+
+test "a snoozed warning that turns critical breaks through" {
+    let s = pair()
+    s.on_sample(0, sample("temp=72000"), 2 * SECOND)
+    s.snooze(1, "temp", WEEK_S)
+    s.on_sample(0, sample("temp=85000"), 3 * SECOND)
+    assert s.servers[0].alerts.len() == 1 && s.servers[0].alerts[0].severity == .Critical
+}
+
+test "a snoozed failed unit doesn't hide the next one" {
+    let s = pair()
+    s.on_sample(0, sample("failed=x.service"), 2 * SECOND)
+    s.snooze(1, "failed:x.service", WEEK_S)
+    assert s.alert_count() == 0
+    s.on_sample(0, sample("failed=x.service,y.service"), 3 * SECOND)
+    assert s.alert_count() == 1 && s.servers[0].alerts[0].id == "failed:y.service"
+}
+
+test "waking an alert shows it without a banner" {
+    let s = pair()
+    s.on_sample(0, sample("temp=72000"), 2 * SECOND)
+    s.snooze(1, "temp", WEEK_S)
+    let banners = s.outbox.len()
+    s.unsnooze("a", "temp")
+    assert s.alert_count() == 1 && s.outbox.len() == banners && s.snoozes.is_empty()
+}
+
+test "limits move in steps, stay ordered, and apply at once" {
+    let s = pair()
+    s.on_sample(0, sample("temp=66000"), 2 * SECOND)
+    assert s.alert_count() == 0
+    s.nudge(.TempWarn, false)
+    assert s.limits.temp_warn == 65.0 && s.alert_count() == 1
+    for _ in 0..50 { s.nudge(.TempWarn, true) }
+    assert s.limits.temp_warn == 75.0 && s.limits.temp_crit == 80.0
+    for _ in 0..50 { s.nudge(.DiskCrit, false) }
+    assert s.limits.disk_crit == 91.0
+    s.reset_limits()
+    assert s.limits.temp_warn == 70.0 && s.limits.disk_crit == 95.0
+    let wild = Limits { temp_warn: 900.0, temp_crit: 0.0, load: -4.0 }
+    wild.tidy()
+    assert wild.temp_warn == 105.0 && wild.temp_crit == 110.0 && wild.load == 0.5
+}
+
+test "minutes are averaged, and gaps stay gaps" {
+    let h = History {}
+    assert h.add(600, [.Some(10.0), .None, .None, .None, .None]).is_none()
+    assert h.add(630, [.Some(20.0), .None, .None, .None, .None]).is_none()
+    let .Some(m) = h.add(660, [.Some(90.0), .None, .None, .None, .None]) else { fail std.NotFound {} }
+    assert m.at == 600 && m.values[CPU] == 15.0 && is_gap(m.values[TEMP])
+    assert m.line() == "600 15.0 - - - -\n"
+    let day = h.series(CPU, .Day, 660)
+    assert day.len() == 144 && day[143] == 15.0 && is_gap(day[142])
+    for r in RANGES { assert h.series(CPU, r, 660).len() <= 256 }
+    // The clock went back: nothing is stored out of order.
+    let _ = h.add(120, [.Some(1.0), .None, .None, .None, .None])
+    let _ = h.add(180, [.Some(1.0), .None, .None, .None, .None])
+    for i in 1..h.minutes.len() { assert h.minutes[i].at > h.minutes[i - 1].at }
+}
+
+test "saved history: old, damaged and disordered lines are skipped" {
+    let now: i64 = 2000000
+    let text = "60 1 1 1 1 1\n${now - 120} 10.5 - 40.0 1 2\nnonsense\n${now - 180} 1 1 1 1 1\n${now + 60} 1 1 1 1 1\n${now - 60} 11"
+    let m = parse_history(text, now)
+    assert m.len() == 1 && m[0].values[CPU] == 10.5 && is_gap(m[0].values[MEM])
+}
+
+test "processes: share of the machine, odd names, reused numbers" {
+    let m = Metrics {}
+    let .Ok(a) = parse_sample("cpu=100 0 0 100\nmem=10 5 0 0\npage=16384\nproc=7 50 2 tmux: server (1)\nproc=8 10 9 b\nproc=9 500 1 old") else { fail std.NotFound {} }
+    let .Ok(b) = parse_sample("cpu=200 0 0 200\nmem=10 5 0 0\npage=16384\nproc=7 90 2 tmux: server (1)\nproc=8 10 9 b\nproc=9 6 1 new\nproc=10 40 1 sh\nproc=junk") else { fail std.NotFound {} }
+    m.add(a.clone(), SECOND)
+    assert m.top(false, 5).is_empty()
+    m.add(b.clone(), 4 * SECOND)
+    let top = m.top(false, 5)
+    assert top.len() == 3
+    assert top[0].name == "tmux: server (1)" && top[0].cpu == 20.0 && top[0].rss == 32768
+    assert top[1].name == "new" && top[1].cpu == 3.0
+    assert m.top(true, 1)[0].name == "b"
+}
+
+test "web pages: only ports that may hold one, first answer wins" {
+    let inv = parse_inventory("@@containers\n{\"Names\":\"web\",\"State\":\"running\",\"Ports\":\"0.0.0.0:9000->80/tcp, 53/udp\"}\n")
+    let ports = open_ports("22 sshd.service\n8096 jellyfin.service\n8920 jellyfin.service\n9000 docker.service\n443 tailscaled.service\nbad\n", .Some(inv))
+    assert ports.len() == 3 && ports[2].key == "ctr:web" && ports[2].port == 9000
+    let links = web_links("8920 https://h:8920/\n8096 http://h:8096/\n", ports)
+    assert (links.lookup("unit:jellyfin.service") ?? "") == "http://h:8096/" && links.len() == 1
+}
+
+test "web pages are looked for again only when services change" {
+    let s = pair()
+    let one = "@@units\na.service loaded active running A\n"
+    s.on_inventory(0, .Ok(parse_inventory(one)))
+    assert s.servers[0].links_due.is_some()
+    s.servers[0].links_due = .None
+    s.on_inventory(0, .Ok(parse_inventory("${one}job.service loaded active exited J\n")))
+    assert s.servers[0].links_due.is_none()
+    s.on_inventory(0, .Ok(parse_inventory("${one}b.service loaded active running B\n")))
+    assert s.servers[0].links_due == .Some(s.now + 30 * SECOND)
+}
+
+test "a snoozed alert hovering around the critical limit is announced once" {
+    let s = pair()
+    s.on_sample(0, sample("temp=75000"), 2 * SECOND)
+    s.snooze(1, "temp", WEEK_S)
+    let before = s.outbox.len()
+    for i in 0..6 { s.on_sample(0, sample(if i % 2 == 0 { "temp=81000" } else { "temp=79000" }), (3 + i) * SECOND) }
+    assert s.outbox.len() == before + 1 && s.snoozes.is_empty() && s.alert_count() == 1
+}
+
+test "a failed add brings back its own form" {
+    let s = pair()
+    s.open_add()
+    s.form = NewContainer { name: "web", image: "nginx" }
+    s.submit_add()
+    s.select(2)
+    s.open_add()
+    s.form.name = "other"
+    s.select(1)
+    s.on_action_done(0, "add", "Added web", .Err("no such image"))
+    assert s.modal == .Some(.AddContainer) && s.form.name == "web" && s.form.image == "nginx"
+}
+
+test "the terminal keeps its focus when the server changes under it" {
+    let s = pair()
+    s.go(.Terminal)
+    s.term_focused = true
+    s.select(2)
+    assert s.term_focused && s.want_term
+}
+
+test "servers with the same name are told apart" {
+    let s = pair()
+    assert s.label(0) == "a"
+    s.on_sample(0, sample("host=raspberrypi"), 2 * SECOND)
+    s.on_sample(1, sample("host=raspberrypi"), 2 * SECOND)
+    assert s.name() == "raspberrypi (a)" && s.tray_menu().contains("raspberrypi (b)")
+}

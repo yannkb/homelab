@@ -1,0 +1,59 @@
+/// What the app remembers between runs: the servers, the alert limits and the snoozed alerts.
+/// `src/io/store.blood` reads and writes it as JSON.
+namespace homelab
+
+/// Where the alert rules fire. One set for every server.
+@derive(std.Json)
+pub struct Limits {
+    temp_warn: f32 = 70.0
+    temp_crit: f32 = 80.0
+    disk_warn: f32 = 90.0
+    disk_crit: f32 = 95.0
+    mem_warn: f32 = 90.0
+    /// 5-minute load above this many times the core count.
+    load: f32 = 1.5
+}
+
+@derive(Copy, Eq)
+pub enum Limit { TempWarn, TempCrit, DiskWarn, DiskCrit, Memory, Load }
+
+/// An alert kept quiet until a Unix time.
+@derive(std.Json)
+pub struct Snooze {
+    host: str
+    id: str
+    title: str
+    /// It was critical when snoozed. A warning that turns critical breaks through its snooze.
+    critical: bool
+    until: i64
+}
+
+@derive(std.Json)
+pub struct Settings {
+    servers: Vec<str> = []
+    limits: Limits = Limits {}
+    snoozes: Vec<Snooze> = []
+}
+
+/// One step up or down. A warning always stays below its critical limit.
+pub fn Limits.nudge(mut l: Limits, which: Limit, up: bool) {
+    let d: f32 = if up { 1.0 } else { -1.0 }
+    match which {
+        .TempWarn => l.temp_warn = clamp_f32(l.temp_warn + 5.0 * d, 40.0, l.temp_crit - 5.0)
+        .TempCrit => l.temp_crit = clamp_f32(l.temp_crit + 5.0 * d, l.temp_warn + 5.0, 110.0)
+        .DiskWarn => l.disk_warn = clamp_f32(l.disk_warn + d, 50.0, l.disk_crit - 1.0)
+        .DiskCrit => l.disk_crit = clamp_f32(l.disk_crit + d, l.disk_warn + 1.0, 99.0)
+        .Memory => l.mem_warn = clamp_f32(l.mem_warn + 5.0 * d, 50.0, 95.0)
+        .Load => l.load = clamp_f32(l.load + 0.5 * d, 0.5, 10.0)
+    }
+}
+
+/// Brings values edited by hand back into range.
+pub fn Limits.tidy(mut l: Limits) {
+    l.temp_warn = clamp_f32(l.temp_warn, 40.0, 105.0)
+    l.temp_crit = clamp_f32(l.temp_crit, l.temp_warn + 5.0, 110.0)
+    l.disk_warn = clamp_f32(l.disk_warn, 50.0, 98.0)
+    l.disk_crit = clamp_f32(l.disk_crit, l.disk_warn + 1.0, 99.0)
+    l.mem_warn = clamp_f32(l.mem_warn, 50.0, 95.0)
+    l.load = clamp_f32(l.load, 0.5, 10.0)
+}

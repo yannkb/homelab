@@ -90,36 +90,38 @@ pub fn State.term_layout(mut s: State, w: f32, h: f32) {
 }
 
 fn State.scroll_term(mut s: State, to: vt.ScrollTarget) {
-    let held = s.term.take()
+    let i = s.at
+    let held = s.servers[i].term.take()
     if move held is .Some(t) {
         let live = move t
         live.scroll(to)
-        s.term = .Some(move live)
+        s.servers[i].term = .Some(move live)
     }
 }
 
 fn State.term_send(mut s: State, bytes: [u8]) {
     s.scroll_term(.Bottom)
-    s.term_out.push_bytes(bytes)
+    let i = s.at
+    s.servers[i].term_out.push_bytes(bytes)
 }
 
 pub fn State.on_term_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) {
-    if !s.term_alive {
+    if !s.here().term_alive {
         if key is .Enter { s.want_reconnect = true }
         return
     }
     let .Some(ev) = term_key(key, mods) else { return }
-    let bytes = if s.term is .Some(t) { t.encode_key(ev, .None) } else { std.bytes.Bytes.new() }
+    let bytes = if s.here().term is .Some(t) { t.encode_key(ev, .None) } else { std.bytes.Bytes.new() }
     s.term_send(bytes)
 }
 
 pub fn State.on_term_text(mut s: State, text: str) {
-    if s.term_alive { s.term_send(text) }
+    if s.here().term_alive { s.term_send(text) }
 }
 
 pub fn State.on_term_paste(mut s: State, text: str) {
-    if !s.term_alive { return }
-    let bytes = if s.term is .Some(t) { t.encode_paste(text) } else { std.bytes.Bytes.new() }
+    if !s.here().term_alive { return }
+    let bytes = if s.here().term is .Some(t) { t.encode_paste(text) } else { std.bytes.Bytes.new() }
     s.term_send(bytes)
 }
 
@@ -129,24 +131,25 @@ pub fn State.on_term_wheel(mut s: State, dy: f32) {
     let lines = (s.term_wheel / TERM_LINE).to_i64()
     if lines == 0 { return }
     s.term_wheel -= lines.to_f32() * TERM_LINE
-    let alt = if s.term is .Some(t) { t.is_alt_screen() } else { true }
+    let alt = if s.here().term is .Some(t) { t.is_alt_screen() } else { true }
     if !alt { s.scroll_term(.Delta(lines)) }
 }
 
 // ---------------------------------------------------------------- the session
 
-pub struct Session { priv child: Option<pty.Pty> = .None }
+/// The shell of one server; it keeps running while another server shows.
+pub struct Session { id: u64, priv child: Option<pty.Pty> = .None }
 
-pub fn Session.start(mut x: Session, mut s: State, home: str) needs { pty.PtySys, std.os.Libc, HlSys } {
+pub fn Session.start(mut x: Session, mut s: State, i: u64, home: str) needs { pty.PtySys, std.os.Libc, HlSys } {
     // Reuses the dashboard's SSH connection, so it opens at once and adds no new login.
-    let args = ["-tt", "-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/homelab-%C", "-o", "ControlPersist=120", s.host.clone()]
-    x.open(mut s, "ssh", args, home)
+    let args = ["-tt", "-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/homelab-%C", "-o", "ControlPersist=120", s.servers[i].host.clone()]
+    x.open(mut s, i, "ssh", args, home)
 }
 
-fn Session.open(mut x: Session, mut s: State, program: str, args: [str], home: str) needs { pty.PtySys, std.os.Libc, HlSys } {
+fn Session.open(mut x: Session, mut s: State, i: u64, program: str, args: [str], home: str) needs { pty.PtySys, std.os.Libc, HlSys } {
     x.stop()
-    s.term_error = .None
-    s.term_out.clear()
+    s.servers[i].term_error = .None
+    s.servers[i].term_out.clear()
     let options = pty.SpawnOptions {
         cwd: home.clone()
         env: .Overlay([("TERM", "xterm-256color"), ("COLORTERM", "truecolor")])
@@ -156,13 +159,13 @@ fn Session.open(mut x: Session, mut s: State, program: str, args: [str], home: s
         .Ok(p) => {
             if p.wait_handle().as_raw_fd() is .Some(fd) { HlSys.nonblock(fd) }
             x.hold(move p)
-            s.term = .Some(new_screen(s.term_rows, s.term_cols))
-            s.term_alive = true
+            s.servers[i].term = .Some(new_screen(s.term_rows, s.term_cols))
+            s.servers[i].term_alive = true
         }
         .Err(_) => {
-            s.term = .None
-            s.term_alive = false
-            s.term_error = .Some("can't start ssh in a terminal")
+            s.servers[i].term = .None
+            s.servers[i].term_alive = false
+            s.servers[i].term_error = .Some("can't start ssh in a terminal")
         }
     }
 }
@@ -178,9 +181,9 @@ pub fn Session.is_open(x: Session) -> bool { x.child.is_some() }
 pub fn Session.fd(x: Session) -> Option<i32> { if x.child is .Some(p) { p.wait_handle().as_raw_fd() } else { .None } }
 
 /// Moves bytes both ways and follows the window's size. Returns whether the screen changed.
-pub fn Session.pump(mut x: Session, mut s: State) -> bool needs { pty.PtySys, std.os.Libc } {
+pub fn Session.pump(mut x: Session, mut s: State, i: u64) -> bool needs { pty.PtySys, std.os.Libc } {
     let child = x.child.take()
-    let screen = s.term.take()
+    let screen = s.servers[i].term.take()
     let changed = false
     let ended = false
     if move child is .Some(c) {
@@ -203,16 +206,16 @@ pub fn Session.pump(mut x: Session, mut s: State) -> bool needs { pty.PtySys, st
             }
             let events: Vec<vt.Event> = []
             t.drain_events(mut events)
-            for e in events { if e is .Reply(bytes) { s.term_out.push_bytes(bytes) } }
-            s.term = .Some(move t)
+            for e in events { if e is .Reply(bytes) { s.servers[i].term_out.push_bytes(bytes) } }
+            s.servers[i].term = .Some(move t)
         }
-        if s.term_out.len() > 0 {
+        if s.servers[i].term_out.len() > 0 {
             // What ssh isn't ready for stays queued: waiting here would also stop the reading.
-            match move (try p.write_some(s.term_out.view_of())) {
+            match move (try p.write_some(s.servers[i].term_out.view_of())) {
                 .Ok(n) => {
                     let rest = std.bytes.Bytes.new()
-                    rest.push_bytes(s.term_out.view_of()[n..s.term_out.len()])
-                    s.term_out = move rest
+                    rest.push_bytes(s.servers[i].term_out.view_of()[n..s.servers[i].term_out.len()])
+                    s.servers[i].term_out = move rest
                 }
                 .Err(e) => if e.kind != .WouldBlock { ended = true }
             }
@@ -220,11 +223,11 @@ pub fn Session.pump(mut x: Session, mut s: State) -> bool needs { pty.PtySys, st
         if p.is_eof() { ended = true }
         x.hold(move p)
     } else {
-        s.term = move screen
+        s.servers[i].term = move screen
     }
     if ended {
         x.stop()
-        s.term_alive = false
+        s.servers[i].term_alive = false
         changed = true
     }
     changed
@@ -237,6 +240,6 @@ pub fn Session.stop(mut x: Session) needs { pty.PtySys, std.os.Libc } {
 
 /// Ends the session for good.
 pub fn Session.end(move x: Session) needs { pty.PtySys, std.os.Libc } {
-    let Session { child } = move x
+    let Session { child, .. } = move x
     if move child is .Some(p) { let _ = pty.Pty.kill_and_close(move p) }
 }

@@ -37,20 +37,23 @@ test "run colours: bold brightens, reverse swaps, 256 colours resolve" {
 }
 
 test "typing returns to the live screen, and a dead session only takes Return" {
-    let s = State { host: "pi", term: .Some(new_screen(4, 20)), term_alive: true }
+    let s = State.new(["pi"])
+    s.servers[0].term = .Some(new_screen(4, 20))
+    s.servers[0].term_alive = true
     s.on_term_text("ls")
     s.on_term_key(.Enter, ui.Mods {})
-    assert std.text.from_utf8_lossy(s.term_out) == "ls\r"
-    s.term_alive = false
+    assert std.text.from_utf8_lossy(s.servers[0].term_out) == "ls\r"
+    s.servers[0].term_alive = false
     s.on_term_text("x")
     s.on_term_key(.Escape, ui.Mods {})
-    assert s.term_out.len() == 3 && !s.want_reconnect
+    assert s.servers[0].term_out.len() == 3 && !s.want_reconnect
     s.on_term_key(.Enter, ui.Mods {})
     assert s.want_reconnect
 }
 
 test "the grid follows the area" {
-    let s = State { host: "pi", cell_w: 8.0 }
+    let s = State.new(["pi"])
+    s.cell_w = 8.0
     s.term_layout(820.0, 360.0)
     assert s.term_cols == 100 && s.term_rows == 20
     s.term_layout(10.0, 10.0)
@@ -58,26 +61,27 @@ test "the grid follows the area" {
 }
 
 test "the wheel scrolls by whole lines and keeps the rest" {
-    let s = State { host: "pi", term_alive: true }
+    let s = State.new(["pi"])
+    s.servers[0].term_alive = true
     let screen = new_screen(4, 20)
     for i in 0..20 { screen.feed_str("line $i\r\n") }
-    s.term = .Some(move screen)
+    s.servers[0].term = .Some(move screen)
     s.on_term_wheel(10.0)
-    assert (if s.term is .Some(t) { t.viewport_offset() } else { 99 }) == 0
+    assert (if s.servers[0].term is .Some(t) { t.viewport_offset() } else { 99 }) == 0
     s.on_term_wheel(10.0)
-    let up: u64 = if s.term is .Some(t) { t.viewport_offset() } else { 99 }
+    let up: u64 = if s.servers[0].term is .Some(t) { t.viewport_offset() } else { 99 }
     assert up == 1
     s.on_term_text("x")
-    assert (if s.term is .Some(t) { t.viewport_offset() } else { 99 }) == 0
+    assert (if s.servers[0].term is .Some(t) { t.viewport_offset() } else { 99 }) == 0
 }
 
 test "every scene loads" {
     for name in SCENES {
-        let s = State { host: "pi" }
+        let s = State.new(["pi"])
         assert load_scene(mut s, name)
         assert s.outbox.is_empty()
     }
-    let s = State { host: "pi" }
+    let s = State.new(["pi"])
     assert !load_scene(mut s, "nope")
 }
 

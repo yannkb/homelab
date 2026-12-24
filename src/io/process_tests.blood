@@ -3,8 +3,8 @@ namespace homelab
 
 test "finished requests give their descriptors back" {
     provide { HlSys, std.sys.Clock.Live } {
-        let s = State { host: "pi" }
-        let b = Backend { host: "pi", next_poll: std.u64.MAX }
+        let s = State.new(["pi"])
+        let b = Backend { id: 1, host: "pi", next_poll: std.u64.MAX }
         let highest: i32 = 0
         for i in 0..120 {
             b.waiting.push(Request { lane: .Work, task: .Report { title: "t$i" }, argv: ["sh", "-c", "echo no >&2; exit 3"], timeout_s: 10 })
@@ -27,15 +27,15 @@ test "finished requests give their descriptors back" {
 
 test "a paste larger than the terminal's buffer goes through" {
     provide { HlSys, pty.PtySys, std.os.Libc, std.sys.Clock.Live } {
-        let s = State { host: "pi" }
+        let s = State.new(["pi"])
         s.fit_term()
-        let x = Session {}
+        let x = Session { id: 1 }
         // Echoes everything back, then reports the byte count.
-        x.open(mut s, "sh", ["-c", "stty raw -echo; echo ready; head -c 300000 | tee /dev/tty | wc -c; sleep 5"], "/")
+        x.open(mut s, 0, "sh", ["-c", "stty raw -echo; echo ready; head -c 300000 | tee /dev/tty | wc -c; sleep 5"], "/")
         let sent = false
         let done = false
         for _ in 0..5000 {
-            let _ = x.pump(mut s)
+            let _ = x.pump(mut s, 0)
             let text = s.term_text()
             if !sent && text.contains("ready") {
                 sent = true
@@ -45,13 +45,31 @@ test "a paste larger than the terminal's buffer goes through" {
             std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
         }
         assert sent && done
-        assert s.term_out.len() == 0
+        assert s.servers[0].term_out.len() == 0
         Session.end(move x)
     }
 }
 
 fn State.term_text(s: State) -> str {
     let out = ""
-    if s.term is .Some(t) { for r in t.snapshot().rows { for run in r.runs { out = "$out${run.text}" } } }
+    if s.servers[0].term is .Some(t) { for r in t.snapshot().rows { for run in r.runs { out = "$out${run.text}" } } }
     out
+}
+
+test "a server taken off the list leaves no process and no open descriptor" {
+    provide { HlSys, std.sys.Clock.Live } {
+        let s = State.new(["pi"])
+        let b = Backend { id: 1, host: "pi", next_poll: std.u64.MAX }
+        b.waiting.push(Request { lane: .Work, task: .Ignore, argv: ["sleep", "60"], timeout_s: 90 })
+        s.now = std.sys.Clock.now()
+        let _ = b.pump(mut s)
+        assert b.running.len() == 1
+        let pid = b.running[0].pid
+        b.retire()
+        assert b.running.is_empty() && b.fds().is_empty() && b.done_fds.len() == 2 && b.retired
+        // Already reaped, so there is nothing left to wait for.
+        assert HlSys.reap(pid) == 127
+        b.close_done()
+        assert b.done_fds.is_empty()
+    }
 }

@@ -193,8 +193,8 @@ priv fn calm() -> Sample {
 }
 
 test "a calm server has no alerts" {
-    assert evaluate(.Some(calm()), .Some(30.0), .None, 0).len() == 0
-    assert evaluate(.None, .None, .None, 0).len() == 0
+    assert evaluate(.Some(calm()), .Some(30.0), .None, 0, Limits {}).len() == 0
+    assert evaluate(.None, .None, .None, 0, Limits {}).len() == 0
 }
 
 test "each rule fires" {
@@ -206,16 +206,16 @@ test "each rule fires" {
     s.undervolt = .Some(true)
     let inv = Inventory { containers: [Container { name: "jf", health: "unhealthy" }] }
     let ids: Vec<str> = []
-    for a in evaluate(.Some(s), .Some(95.0), .Some(inv), 0) { ids.push(a.id.clone()) }
+    for a in evaluate(.Some(s), .Some(95.0), .Some(inv), 0, Limits {}) { ids.push(a.id.clone()) }
     // Criticals first.
-    assert std.text.join(ids, " ") == "temp volt disk:/mnt/usb mem load failed ctr:jf"
+    assert std.text.join(ids, " ") == "temp volt disk:/mnt/usb mem load failed:x.service ctr:jf"
 }
 
 test "criticals sort first and thresholds hold" {
     let s = calm()
     s.temp_c = .Some(72.0)
     s.disks = [Disk { mount: "/", size: 100, used: 96 }]
-    let a = evaluate(.Some(s), .None, .None, 0)
+    let a = evaluate(.Some(s), .None, .None, 0, Limits {})
     assert a[0].severity == .Critical && a[0].id == "disk:/"
     assert a[1].severity == .Warning
 }
@@ -223,7 +223,7 @@ test "criticals sort first and thresholds hold" {
 test "offline needs consecutive failures and hides the rest" {
     let s = calm()
     s.temp_c = .Some(90.0)
-    assert evaluate(.Some(s.clone()), .None, .None, 1).len() == 1
-    let a = evaluate(.Some(s), .None, .None, 2)
+    assert evaluate(.Some(s.clone()), .None, .None, 1, Limits {}).len() == 1
+    let a = evaluate(.Some(s), .None, .None, 2, Limits {})
     assert a.len() == 1 && a[0].id == "offline"
 }

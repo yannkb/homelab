@@ -12,7 +12,7 @@ priv fn react(mut s: State, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
 priv struct Rig { sh: ui.Window, w: ui.Scene<Msg>, s: State }
 
 priv fn rig(scene: str) -> Rig {
-    let s = State { host: "pi" }
+    let s = State.new(["pi"])
     s.fit_term()
     assert load_scene(mut s, scene)
     let w = ui.Scene.open<Msg>(4096, s.win_w, s.win_h)
@@ -68,7 +68,7 @@ test "the sidebar and shortcuts switch pages" {
 test "row buttons act on their own row" {
     let g = rig("services")
     g.click(row_tool("unit-list", "unit-sshd.service", "restart"))
-    assert g.s.outbox.len() == 1 && g.s.busy.contains("unit:sshd.service")
+    assert g.s.outbox.len() == 1 && g.s.servers[0].busy.contains("unit:sshd.service")
     // Run by a systemd unit: the remove button is inert.
     g.click(row_tool("ctr-list", "ctr-jellyfin", "remove"))
     assert g.s.modal.is_none()
@@ -114,7 +114,7 @@ test "the add form types, and Return submits it" {
     g.click(at.child("add-1"))
     g.send(.Commit { text: "nginx" })
     g.send(.Key { key: .Enter })
-    assert g.s.modal.is_none() && g.s.busy.contains("add")
+    assert g.s.modal.is_none() && g.s.servers[0].busy.contains("add")
 }
 
 test "the terminal takes focus, text and control keys but leaves app shortcuts" {
@@ -126,7 +126,7 @@ test "the terminal takes focus, text and control keys but leaves app shortcuts" 
     g.send(.Key { key: .Enter })
     g.send(.Key { key: .Char { ch: 'c' }, mods: ui.Mods { ctrl: true } })
     g.send(.Key { key: .Tab })
-    assert std.text.from_utf8_lossy(g.s.term_out) == "ls\r\x03\t"
+    assert std.text.from_utf8_lossy(g.s.servers[0].term_out) == "ls\r\x03\t"
     g.send(.Key { key: .Char { ch: 'v' }, mods: ui.Mods { cmd: true } })
     assert g.s.want_paste
     g.send(.Key { key: .Char { ch: '1' }, mods: ui.Mods { cmd: true } })
@@ -152,7 +152,7 @@ test "hovering a chart picks a sample, and leaving clears it" {
     let g = rig("overview")
     let .Some(r) = g.w.rect_of(panel().child("page-0").child("overview").child("gauges").child("gauge-0").child("chart")) else { fail std.NotFound {} }
     g.send(.Move { x: r.x + r.w - 1.0, y: r.y + 30.0 })
-    assert g.s.hover is .Some((which, i)) && which == 0 && i == g.s.metrics.cpu.len() - 1
+    assert g.s.hover is .Some((which, i)) && which == 0 && i == g.s.servers[0].metrics.cpu.len() - 1
     g.send(.Move { x: 5.0, y: 700.0 })
     assert g.s.hover.is_none()
 }
@@ -164,4 +164,43 @@ test "chart axes and picking" {
     assert chart_pick(142.0, 42.0, 100.0, 11) == .Some(10)
     assert chart_pick(10.0, 42.0, 100.0, 11).is_none()
     assert chart_pick(50.0, 42.0, 100.0, 1).is_none()
+}
+
+test "the sidebar switches servers, and the dialog adds and removes them" {
+    let g = rig("servers")
+    let at = ui.key("root").child("dialog").child("center").child("middle").child("panel")
+    g.click(at.child("new-host"))
+    g.send(.Commit { text: "beta" })
+    g.send(.Key { key: .Enter })
+    assert g.s.servers.len() == 3 && g.s.here().host == "beta" && g.s.modal.is_none()
+    g.click(split().child("nav").child("rows").child("server-1").child("hit"))
+    assert g.s.at == 0
+    g.click(split().child("nav").child("rows").child("top").child("servers").child("hit"))
+    assert g.s.modal == .Some(.Servers)
+    g.click(at.child("host-3").child("remove").child("hit"))
+    assert g.s.servers.len() == 2
+}
+
+test "alerts snooze and wake from the page, and limits step" {
+    let g = rig("alerts")
+    let page = panel().child("page-3").child("alerts")
+    let before = g.s.alert_count()
+    assert before > 0
+    let id = g.s.servers[0].alerts[0].id.clone()
+    g.click(page.child("alert-1-$id").child("day").child("hit"))
+    assert g.s.alert_count() == before - 1 && g.s.snoozes.len() == 1
+    g.click(page.child("quiet").child("snooze-0").child("wake").child("hit"))
+    assert g.s.alert_count() == before && g.s.snoozes.is_empty()
+}
+
+test "the range and process switches, and a web page button" {
+    let g = rig("history")
+    let page = panel().child("page-0").child("overview")
+    g.click(page.child("range").child("pick").child("seg-1"))
+    assert g.s.range == .Day
+    let h = rig("services")
+    h.click(row_tool("unit-list", "unit-ariang.service", "open"))
+    assert h.s.outbox.len() == 1
+    assert h.s.outbox[0].job is .Open { url } && url == "http://192.0.2.10:8081/"
+    assert h.w.rect_of(row_tool("unit-list", "unit-sshd.service", "open")).is_none()
 }

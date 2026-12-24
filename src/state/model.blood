@@ -38,6 +38,25 @@ pub struct Sample {
     failed_units: Vec<str> = []
     /// The firmware's under-voltage alarm (hwmon `in0_lcrit_alarm`); None when unavailable.
     undervolt: Option<bool> = .None
+    /// Every process, when the poll asked for them; see `PROCS_SCRIPT`.
+    procs: Vec<Proc> = []
+}
+
+/// One process as the kernel counts it.
+pub struct Proc {
+    pid: u64
+    /// CPU time used since it started, in clock ticks.
+    ticks: u64
+    rss: u64
+    name: str
+}
+
+/// One process over the last poll: its share of the whole machine's CPU, and its memory.
+pub struct ProcUse {
+    pid: u64
+    name: str
+    cpu: f32
+    rss: u64
 }
 
 /// The shell script the poller runs over SSH. One `key=value` line per fact.
@@ -56,6 +75,17 @@ df -P -B1 -x tmpfs -x devtmpfs -x efivarfs -x overlay -x squashfs 2>/dev/null | 
 awk 'NR>2{sub(":"," ");if($1!="lo"){rx+=$2;tx+=$10}}END{print "net="rx" "tx}' /proc/net/dev
 echo "failed=$(systemctl --failed --no-legend --plain --no-pager 2>/dev/null | awk '{print $1}' | paste -sd, -)"
 echo "undervolt=$(cat /sys/class/hwmon/hwmon*/in0_lcrit_alarm 2>/dev/null | head -1)"
+"#
+
+/// Added to the poll while the Overview shows. `proc=<pid> <ticks> <memory pages> <name>`; the
+/// name stands in brackets in `/proc/<pid>/stat` and may itself hold spaces and brackets.
+pub const PROCS_SCRIPT: str = r#"
+echo "page=$(getconf PAGESIZE)"
+cat /proc/[0-9]*/stat 2>/dev/null | awk '{
+  pid=$1; rest=$0; sub(/^.*\) /,"",rest); split(rest,f," ")
+  name=$0; sub(/^[^(]*\(/,"",name); sub(/\) [^)]*$/,"",name)
+  print "proc="pid" "f[12]+f[13]" "f[22]" "name
+}'
 "#
 
 // ---------------------------------------------------------------- text helpers
@@ -121,6 +151,7 @@ pub fn has(xs: Vec<str>, x: str) -> bool {
 pub fn parse_sample(out: str) -> Result<Sample, str> {
     let s = Sample {}
     let seen_cpu = false
+    let page: u64 = 4096
     for line in out.lines() {
         let .Some(kv) = cut(line, "=") else { continue }
         let k = kv.0.clone()
@@ -177,6 +208,13 @@ pub fn parse_sample(out: str) -> Result<Sample, str> {
             for u in v.split(",") {
                 if !u.is_empty() { s.failed_units.push(u.clone()) }
             }
+        } else if k == "page" {
+            page = u64_or(v, 4096)
+        } else if k == "proc" {
+            let (cols, name) = split_columns(v, 3)
+            if cols.len() == 3 && !name.is_empty() {
+                s.procs.push(Proc { pid: u64_or(cols[0], 0), ticks: u64_or(cols[1], 0), rss: u64_or(cols[2], 0) * page, name })
+            }
         } else if k == "undervolt" {
             s.undervolt = if v == "0" { .Some(false) } else if v == "1" { .Some(true) } else { .None }
         }
@@ -216,6 +254,32 @@ pub struct Metrics {
     rx: Vec<f32> = []
     tx: Vec<f32> = []
     last_at: u64 = 0
+    /// Empty until two polls in a row listed the processes.
+    procs: Vec<ProcUse> = []
+}
+
+fn proc_use(prev: Sample, cur: Sample) -> Vec<ProcUse> {
+    let out: Vec<ProcUse> = []
+    if prev.procs.is_empty() || cpu_total(cur.cpu) <= cpu_total(prev.cpu) { return out }
+    let all = (cpu_total(cur.cpu) - cpu_total(prev.cpu)).to_f64()
+    let before: Map<u64, u64> = Map.new()
+    for p in prev.procs { before.insert(p.pid, p.ticks) }
+    for p in cur.procs {
+        // One seen only once can't be measured yet; that also leaves out the poll's own commands.
+        let .Some(was) = before.lookup(p.pid) else { continue }
+        // Fewer ticks than before: another process took the number over.
+        let used = if p.ticks >= was { p.ticks - was } else { p.ticks }
+        out.push(ProcUse { pid: p.pid, name: p.name.clone(), cpu: clamp_f32((used.to_f64() * 100.0 / all).to_f32(), 0.0, 100.0), rss: p.rss })
+    }
+    out
+}
+
+/// The `n` heaviest processes, by memory or by CPU.
+pub fn Metrics.top(m: Metrics, by_mem: bool, n: u64) -> Vec<ProcUse> {
+    let all = m.procs.clone()
+    all.sort_by { a, b => if by_mem || a.cpu == b.cpu { b.rss.cmp(a.rss) } else if a.cpu > b.cpu { .Less } else { .Greater } }
+    all.truncate(n)
+    all
 }
 
 fn push_hist(mut q: Vec<f32>, v: f32) {
@@ -230,6 +294,7 @@ fn last_of(q: Vec<f32>) -> Option<f32> { if q.len() == 0 { .None } else { .Some(
 
 /// Adds a sample taken at `at_ns` on the monotonic clock.
 pub fn Metrics.add(mut m: Metrics, move s: Sample, at_ns: u64) {
+    m.procs = if m.last is .Some(prev) { proc_use(prev, s) } else { [] }
     if m.last is .Some(prev) {
         if cpu_pct(prev.cpu, s.cpu) is .Some(c) { push_hist(mut m.cpu, c) }
         let dt = std.num.max<f64>(monus(at_ns, m.last_at).to_f64() / 1000000000.0, 0.001)
@@ -242,6 +307,14 @@ pub fn Metrics.add(mut m: Metrics, move s: Sample, at_ns: u64) {
     if s.temp_c is .Some(t) { push_hist(mut m.temp, t) }
     m.last = .Some(move s)
     m.last_at = at_ns
+}
+
+/// The newest reading of each value the history keeps.
+pub fn Metrics.latest(m: Metrics) -> [Option<f32>; 5] { [last_of(m.cpu), last_of(m.mem), last_of(m.temp), last_of(m.rx), last_of(m.tx)] }
+
+/// The points of one chart, `CPU` to `TX`, over the last minutes.
+pub fn Metrics.live(m: Metrics, which: u64) -> Vec<f32> {
+    if which == CPU { m.cpu.clone() } else if which == MEM { m.mem.clone() } else if which == TEMP { m.temp.clone() } else if which == RX { m.rx.clone() } else { m.tx.clone() }
 }
 
 pub fn Metrics.cpu_now(m: Metrics) -> Option<f32> { last_of(m.cpu) }

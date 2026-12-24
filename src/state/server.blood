@@ -1,0 +1,162 @@
+/// One server: what was last heard from it, and its shell. `State` holds one per SSH host.
+namespace homelab
+
+pub struct Server {
+    /// Stays the same while servers are added and removed; the background jobs refer to it.
+    id: u64
+    /// The name given to `ssh`.
+    host: str
+
+    // Connection and metrics.
+    metrics: Metrics = Metrics {}
+    history: History = History {}
+    /// None until the first poll answers.
+    online: Option<bool> = .None
+    failures: u64 = 0
+    last_error: Option<str> = .None
+    last_ok: Option<u64> = .None
+    power: Option<Power> = .None
+
+    // Services.
+    inventory: Option<Inventory> = .None
+    inventory_error: Option<str> = .None
+    /// Units the user acted on, kept visible after they stop.
+    touched: Set<str> = Set.new()
+    busy: Set<str> = Set.new()
+    /// The container last submitted here, to show again if adding it fails.
+    form_sent: NewContainer = NewContainer {}
+    /// Web pages found on the server, by `unit:<name>` or `ctr:<name>`.
+    links: Map<str, str> = Map.new()
+    /// What ran when the web pages were last looked for, and when to look again.
+    links_for: str = ""
+    links_due: Option<u64> = .None
+
+    // Alerts.
+    alerts: Vec<Alert> = []
+    /// True right now, but snoozed.
+    snoozed: Vec<Alert> = []
+    alerts_primed: bool = false
+
+    // Terminal.
+    term: Option<vt.Terminal> = .None
+    term_alive: bool = false
+    term_error: Option<str> = .None
+    term_out: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Server.is_online(v: Server) -> bool { v.online == .Some(true) }
+
+/// Its own name once known, else the SSH host.
+pub fn Server.name(v: Server) -> str { if v.metrics.last is .Some(m) && !m.host.is_empty() { m.host.clone() } else { v.host.clone() } }
+
+pub fn Server.status_text(v: Server) -> str {
+    if v.power is .Some(p) { return if p == .Reboot { "Rebooting…" } else { "Shut down" } }
+    let .Some(on) = v.online else { return "Connecting…" }
+    if !on { return "Offline" }
+    if v.metrics.last is .Some(m) { "Online · up ${fmt_uptime(m.uptime_s)}" } else { "Online" }
+}
+
+pub fn Server.worst_alert(v: Server) -> Option<Severity> {
+    if v.alerts.is_empty() { return .None }
+    for a in v.alerts { if a.severity == .Critical { return .Some(.Critical) } }
+    .Some(.Warning)
+}
+
+/// What the Services page shows by default: running containers and long-running app services.
+pub fn Server.running_count(v: Server) -> Option<u64> {
+    let .Some(inv) = v.inventory else { return .None }
+    let n: u64 = 0
+    for c in inv.containers { if c.is_running() { n += 1 } }
+    for u in inv.units {
+        if u.is_long_running() && !is_system_unit(u.name) && !inv.owns_unit(u.name) { n += 1 }
+    }
+    .Some(n)
+}
+
+// ---------------------------------------------------------------- web pages
+
+/// Prints `port unit` for each TCP port open to other machines. Naming the process behind a port
+/// takes root, so this runs only when the set of running services changes, not on every poll.
+pub const PORTS_SCRIPT: str = r#"
+{ sudo -n ss -ltnpH 2>/dev/null || ss -ltnpH 2>/dev/null; } | while read -r _ _ _ addr _ who; do
+  case "$addr" in 127.*|"[::1]"*) continue;; esac
+  pid=${who#*pid=}
+  [ "$pid" = "$who" ] && continue
+  unit=$(grep -o '[^/]*\.service' "/proc/${pid%%,*}/cgroup" 2>/dev/null | head -1)
+  [ -n "$unit" ] && echo "${addr##*:} $unit"
+done | sort -u
+exit 0
+"#
+
+/// Runs on this Mac: `$1` is the SSH host, `$2` the ports. Prints the ports that answer with a web page,
+/// so a link shows only when it opens from here. Behind a jump host or a forwarded port the address
+/// could be another machine's on this network, so such servers get no links.
+pub const PROBE_SCRIPT: str = r#"
+host=$(ssh -G -- "$1" 2>/dev/null | awk '
+  $1 == "hostname" { h = $2 }
+  ($1 == "proxyjump" || $1 == "proxycommand") && $2 != "none" { via = 1 }
+  END { if (!via) print h }')
+case "$host" in ""|localhost|127.*|::1) exit 0;; *:*) host="[$host]";; esac
+for p in $2; do (
+  for u in http https; do
+    r=$(curl -gsk -m 4 -L --max-redirs 5 -o /dev/null -w '%{http_code} %{content_type}' "$u://$host:$p/")
+    case "$r" in 2*text/html*|401*) echo "$p $u://$host:$p/"; break;; esac
+  done
+) & done
+wait
+exit 0
+"#
+
+/// Ports that never hold a web page; speaking HTTP to them only fills their logs.
+const NOT_WEB: [u64; 11] = [22, 25, 53, 111, 139, 445, 2049, 3306, 5432, 6379, 27017]
+
+@derive(Eq)
+pub struct OpenPort { key: str, port: u64 }
+
+fn add_port(mut out: Vec<OpenPort>, key: str, port: u64) {
+    for p in NOT_WEB { if p == port { return } }
+    for o in out { if o.port == port && o.key == key { return } }
+    out.push(OpenPort { key: key.clone(), port })
+}
+
+/// The ports worth trying: those of units, from `PORTS_SCRIPT`, and those Docker publishes.
+pub fn open_ports(out: str, inv: Option<Inventory>) -> Vec<OpenPort> {
+    let ports: Vec<OpenPort> = []
+    for l in out.lines() {
+        let w = words(l)
+        // Docker's own process holds the ports of its containers, which have their own rows.
+        // Tailscale's page only says that this is a Tailscale machine.
+        if w.len() != 2 || w[1] == "docker.service" || w[1] == "tailscaled.service" { continue }
+        if parse_u64_opt(w[0]) is .Some(p) { add_port(mut ports, "unit:${w[1]}", p) }
+    }
+    if inv is .Some(i) {
+        for c in i.containers {
+            for one in c.ports.split(", ") {
+                if !one.ends_with("/tcp") { continue }
+                if cut(one, "→") is .Some(hc) && parse_u64_opt(hc.0) is .Some(p) { add_port(mut ports, "ctr:${c.name}", p) }
+            }
+        }
+    }
+    ports
+}
+
+/// The first web page of each unit and container, from `PROBE_SCRIPT`'s answer.
+pub fn web_links(out: str, ports: Vec<OpenPort>) -> Map<str, str> {
+    let links: Map<str, str> = Map.new()
+    for o in ports {
+        if links.contains(o.key) { continue }
+        for l in out.lines() {
+            let .Some(hit) = cut(l, " ") else { continue }
+            if hit.0 == "${o.port}" { links.insert(o.key.clone(), hit.1.trim()) }
+        }
+    }
+    links
+}
+
+/// Names what runs, so a change shows. One-shot jobs come and go, and are left out.
+fn Inventory.running_names(inv: Inventory) -> str {
+    let names: Vec<str> = []
+    for u in inv.units { if u.is_running() && u.is_long_running() { names.push(u.name.clone()) } }
+    for c in inv.containers { if c.is_running() { names.push("${c.name} ${c.ports}") } }
+    std.text.join(names, "\n")
+}

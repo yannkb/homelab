@@ -5,37 +5,48 @@ namespace homelab
 
 fn overview_page(mut v: ui.View<Msg>, s: State, k: Look) {
     v.col("overview", page_box()) { mut v =>
-        let .Some(m) = s.metrics.last else {
-            if s.online == .Some(false) && s.last_error is .Some(e) {
-                empty(mut v, "empty", k, "Can't reach the server", "ssh ${s.host}: $e")
+        let .Some(m) = s.here().metrics.last else {
+            if s.here().online == .Some(false) && s.here().last_error is .Some(e) {
+                empty(mut v, "empty", k, "Can't reach ${s.here().host}", "ssh ${s.here().host}: $e")
             } else {
-                empty(mut v, "empty", k, "Connecting to ${s.host}…", "Opening an SSH connection.")
+                empty(mut v, "empty", k, "Connecting to ${s.here().host}…", "Opening an SSH connection.")
             }
             return
         }
         identity(mut v, s, k, m)
-        if s.online == .Some(false) && s.power.is_none() {
-            callout(mut v, "stale", k, .Bad, "Showing the last known data", s.last_error ?? "")
+        if s.here().online == .Some(false) && s.here().power.is_none() {
+            callout(mut v, "stale", k, .Bad, "Showing the last known data", s.here().last_error ?? "")
         }
         attention(mut v, s, k)
 
         let w = s.content_w()
+        v.row("range", mid(10.0)) { mut v =>
+            line(mut v, "title", "Activity", 14.0, ui.FACE_MEDIUM, k.text)
+            gap_x(mut v, "gap")
+            let on: u64 = match s.range {
+                .Live => 0
+                .Day => 1
+                .Week => 2
+            }
+            segments(mut v, "pick", k, ["5 min", "24 hours", "7 days"], on, 80.0) { i => .SetRange(RANGES[i]) }
+        }
         let third = (w - 24.0) / 3.0
         v.row("gauges", ui.Box { gap: 12.0 }) { mut v =>
-            let cpu = s.metrics.cpu_now()
-            gauge(mut v, s, k, 0, third, "CPU", cpu, "busy across all cores", if (cpu ?? 0.0) >= 85.0 { .Warn } else { .Good }, s.metrics.cpu)
+            let cpu = s.here().metrics.cpu_now()
+            gauge(mut v, s, k, CPU, third, "CPU", cpu, "busy across all cores", if (cpu ?? 0.0) >= 85.0 { .Warn } else { .Good })
             let used = monus(m.mem_total_kb, m.mem_avail_kb).to_f64() * 1024.0
-            let mem = s.metrics.mem_now()
+            let mem = s.here().metrics.mem_now()
             let mem_text = "${fmt_bytes(used)} of ${fmt_bytes(m.mem_total_kb.to_f64() * 1024.0)}"
-            gauge(mut v, s, k, 1, third, "Memory", mem, mem_text, if (mem ?? 0.0) >= MEM_WARN { .Warn } else { .Good }, s.metrics.mem)
+            gauge(mut v, s, k, MEM, third, "Memory", mem, mem_text, if (mem ?? 0.0) >= s.limits.mem_warn { .Warn } else { .Good })
             let t = m.temp_c ?? 0.0
-            gauge(mut v, s, k, 2, third, "Temperature", m.temp_c, "SoC sensor", if t >= TEMP_CRIT { .Bad } else if t >= TEMP_WARN { .Warn } else { .Good }, s.metrics.temp)
+            gauge(mut v, s, k, TEMP, third, "Temperature", m.temp_c, "SoC sensor", if t >= s.limits.temp_crit { .Bad } else if t >= s.limits.temp_warn { .Warn } else { .Good })
         }
         let half = (w - 12.0) / 2.0
         v.row("row2", ui.Box { gap: 12.0 }) { mut v =>
-            system_card(mut v, k, m, half)
+            system_card(mut v, s, k, m, half)
             network_card(mut v, s, k, half)
         }
+        procs_card(mut v, s, k)
         v.col("storage", card_box(mut v, k, .Fill, 16.0, 10.0)) { mut v =>
             line(mut v, "title", "Storage", 12.0, ui.FACE_MEDIUM, k.muted)
             for d in m.disks {
@@ -44,11 +55,36 @@ fn overview_page(mut v: ui.View<Msg>, s: State, k: Look) {
                         fill_line(mut v, "mount", d.mount, 13.0, ui.FACE_MEDIUM, k.text)
                         muted(mut v, "used", "${fmt_bytes(d.used.to_f64())} of ${fmt_bytes(d.size.to_f64())} · ${fixed(d.pct(), 0)}%", k)
                     }
-                    bar(mut v, "bar", k, w - 32.0, d.pct(), DISK_WARN, DISK_CRIT)
+                    bar(mut v, "bar", k, w - 32.0, d.pct(), s.limits.disk_warn, s.limits.disk_crit)
                 }
             }
         }
         services_card(mut v, s, k)
+    }
+}
+
+/// A chart's points over the range picked.
+fn State.points(s: State, which: u64) -> Vec<f32> {
+    if s.range == .Live { s.here().metrics.live(which) } else { s.here().history.series(which, s.range, s.wall) }
+}
+
+fn procs_card(mut v: ui.View<Msg>, s: State, k: Look) {
+    v.col("procs", card_box(mut v, k, .Fill, 16.0, 8.0)) { mut v =>
+        v.row("head", mid(8.0)) { mut v =>
+            fill_line(mut v, "title", "Top processes", 12.0, ui.FACE_MEDIUM, k.muted)
+            segments(mut v, "by", k, ["CPU", "Memory"], if s.procs_by_mem { 1 } else { 0 }, 74.0) { i => .ProcsByMem(i == 1) }
+        }
+        let top = s.here().metrics.top(s.procs_by_mem, 5)
+        if top.is_empty() { muted(mut v, "wait", "Measuring…", k) }
+        let num = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Right), color: .Some(ink(k.text)) })
+        for p in top {
+            v.row("proc-${p.pid}", mid(8.0)) { mut v =>
+                fill_line(mut v, "name", p.name, 13.0, ui.FACE_MEDIUM, k.text)
+                muted(mut v, "pid", "${p.pid}", k)
+                v.text_box("cpu", "${fixed(p.cpu, 1)}%", .Fixed { pt: 64.0 }, .Fixed { pt: line_h(13.0) }, num)
+                v.text_box("mem", fmt_bytes(p.rss.to_f64()), .Fixed { pt: 72.0 }, .Fixed { pt: line_h(13.0) }, num)
+            }
+        }
     }
 }
 
@@ -58,7 +94,7 @@ fn identity(mut v: ui.View<Msg>, s: State, k: Look, m: Sample) {
         if x.is_empty() { continue }
         facts = if facts.is_empty() { x.clone() } else { "$facts  ·  $x" }
     }
-    let updated = if s.last_ok is .Some(t) { fmt_ago(monus(s.now, t) / SECOND) } else { "" }
+    let updated = if s.here().last_ok is .Some(t) { fmt_ago(monus(s.now, t) / SECOND) } else { "" }
     v.row("identity", mid(12.0)) { mut v =>
         v.col("who", ui.Box { gap: 4.0 }) { mut v =>
             v.row("name", mid(10.0)) { mut v =>
@@ -67,12 +103,12 @@ fn identity(mut v: ui.View<Msg>, s: State, k: Look, m: Sample) {
             }
             fill_line(mut v, "facts", facts, 12.0, ui.FACE_REGULAR, k.muted)
         }
-        muted(mut v, "updated", "${s.host} · updated $updated", k)
+        muted(mut v, "updated", "${s.here().host} · updated $updated", k)
     }
 }
 
 fn attention(mut v: ui.View<Msg>, s: State, k: Look) {
-    let .Some(worst) = s.worst_alert() else { return }
+    let .Some(worst) = s.here().worst_alert() else { return }
     let bad = worst == .Critical
     let st = v.style(ui.Style {
         bg: .Some(ink(if bad { k.bad_bg } else { k.warn_bg })), border_w: 1.0, border: .Some(ink(if bad { k.bad_border } else { k.warn_border }))
@@ -80,12 +116,12 @@ fn attention(mut v: ui.View<Msg>, s: State, k: Look) {
     })
     v.col("attention", ui.Box { style: st, gap: 8.0 }) { mut v =>
         v.row("head", mid(8.0)) { mut v =>
-            fill_line(mut v, "title", "Needs attention · ${s.alerts.len()}", 12.0, ui.FACE_MEDIUM, if bad { k.bad } else { k.warn })
+            fill_line(mut v, "title", "Needs attention · ${s.here().alerts.len()}", 12.0, ui.FACE_MEDIUM, if bad { k.bad } else { k.warn })
             let link = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), bg: .Some(ui.Color.clear()), color: .Some(ink(k.text)), hover_color: .Some(ink(k.muted)), pad: ui.Insets.xy(8.0, 4.0), radius: 6.0 })
             v.button_box("all", "All alerts", .Hug, .Fixed { pt: 25.0 }, link, .Go(.Alerts))
         }
-        for i in 0..std.num.min<u64>(s.alerts.len(), 4) {
-            let a = s.alerts[i]
+        for i in 0..std.num.min<u64>(s.here().alerts.len(), 4) {
+            let a = s.here().alerts[i]
             v.row("alert-${a.id}", mid(10.0)) { mut v =>
                 dot(mut v, "dot", k, if a.severity == .Critical { .Bad } else { .Warn })
                 line(mut v, "title", a.title, 13.0, ui.FACE_MEDIUM, k.text)
@@ -95,9 +131,9 @@ fn attention(mut v: ui.View<Msg>, s: State, k: Look) {
     }
 }
 
-fn gauge(mut v: ui.View<Msg>, s: State, k: Look, at: u64, w: f32, title: str, value: Option<f32>, detail: str, tone: Tone, hist: Vec<f32>) {
+fn gauge(mut v: ui.View<Msg>, s: State, k: Look, at: u64, w: f32, title: str, value: Option<f32>, detail: str, tone: Tone) {
     let shown: Tone = if value.is_some() { tone } else { .Idle }
-    let f: Scale = if at == 2 { .Celsius } else { .Percent }
+    let f: Scale = if at == TEMP { .Celsius } else { .Percent }
     v.col("gauge-$at", card_box(mut v, k, .Fixed { pt: w }, 16.0, 10.0)) { mut v =>
         v.row("head", mid(8.0)) { mut v =>
             fill_line(mut v, "title", title, 12.0, ui.FACE_MEDIUM, k.muted)
@@ -105,16 +141,16 @@ fn gauge(mut v: ui.View<Msg>, s: State, k: Look, at: u64, w: f32, title: str, va
         }
         line(mut v, "value", if value is .Some(x) { f.show(x) } else { "—" }, 26.0, ui.FACE_MEDIUM, k.text)
         fill_line(mut v, "detail", detail, 12.0, ui.FACE_REGULAR, k.muted)
-        chart(mut v, s, k, at, w - 32.0, 90.0, f, [Series { name: "", color: k.tone(shown), points: hist.clone() }])
+        chart(mut v, s, k, at, w - 32.0, 90.0, f, [Series { name: "", color: k.tone(shown), points: s.points(at) }])
     }
 }
 
-fn system_card(mut v: ui.View<Msg>, k: Look, m: Sample, w: f32) {
+fn system_card(mut v: ui.View<Msg>, s: State, k: Look, m: Sample, w: f32) {
     let box = card_box(mut v, k, .Fixed { pt: w }, 16.0, 11.0)
     v.col("system", ui.Box { min_h: CARD2_H, ..box }) { mut v =>
         line(mut v, "title", "System", 12.0, ui.FACE_MEDIUM, k.muted)
         let load = "${fixed(m.load[0], 2)} · ${fixed(m.load[1], 2)} · ${fixed(m.load[2], 2)}  (${m.nproc} cores)"
-        kv(mut v, "load", k, "Load", load, .Some(if m.load[1] > load_limit(m) { .Warn } else { .Good }))
+        kv(mut v, "load", k, "Load", load, .Some(if m.load[1] > load_limit(m, s.limits) { .Warn } else { .Good }))
         kv(mut v, "uptime", k, "Uptime", fmt_uptime(m.uptime_s), .None)
         let swap = if m.swap_total_kb == 0 { "none" } else { "${fmt_bytes(monus(m.swap_total_kb, m.swap_free_kb).to_f64() * 1024.0)} used" }
         kv(mut v, "swap", k, "Swap", swap, .None)
@@ -133,7 +169,7 @@ fn network_card(mut v: ui.View<Msg>, s: State, k: Look, w: f32) {
     v.col("network", ui.Box { min_h: CARD2_H, ..box }) { mut v =>
         v.row("head", mid(8.0)) { mut v =>
             fill_line(mut v, "title", "Network", 12.0, ui.FACE_MEDIUM, k.muted)
-            line(mut v, "rates", "↓ ${fmt_rate(last_of(s.metrics.rx) ?? 0.0)}   ↑ ${fmt_rate(last_of(s.metrics.tx) ?? 0.0)}", 12.0, ui.FACE_MEDIUM, k.text)
+            line(mut v, "rates", "↓ ${fmt_rate(last_of(s.here().metrics.rx) ?? 0.0)}   ↑ ${fmt_rate(last_of(s.here().metrics.tx) ?? 0.0)}", 12.0, ui.FACE_MEDIUM, k.text)
         }
         v.row("legend", mid(6.0)) { mut v =>
             for (name, color) in [("Down", k.blue), ("Up", k.good)] {
@@ -142,8 +178,8 @@ fn network_card(mut v: ui.View<Msg>, s: State, k: Look, w: f32) {
                 line(mut v, "name-$name", name, 12.0, ui.FACE_REGULAR, k.text)
             }
         }
-        let down = Series { name: "↓", color: k.blue, points: s.metrics.rx.clone() }
-        let up = Series { name: "↑", color: k.good, points: s.metrics.tx.clone() }
+        let down = Series { name: "↓", color: k.blue, points: s.points(RX) }
+        let up = Series { name: "↑", color: k.good, points: s.points(TX) }
         chart(mut v, s, k, 3, w - 32.0, 102.0, .Rate, [move down, move up])
     }
 }
@@ -152,9 +188,9 @@ fn services_card(mut v: ui.View<Msg>, s: State, k: Look) {
     v.col("services", card_box(mut v, k, .Fill, 16.0, 10.0)) { mut v =>
         v.row("head", mid(8.0)) { mut v =>
             fill_line(mut v, "title", "Services", 12.0, ui.FACE_MEDIUM, k.muted)
-            if s.inventory.is_some() { button(mut v, "manage", k, .Ghost, "", "Manage", true, .Go(.Services)) }
+            if s.here().inventory.is_some() { button(mut v, "manage", k, .Ghost, "", "Manage", true, .Go(.Services)) }
         }
-        let .Some(inv) = s.inventory else {
+        let .Some(inv) = s.here().inventory else {
             muted(mut v, "loading", "Loading…", k)
             return
         }
@@ -199,11 +235,11 @@ fn matches(q: str, a: str, b: str) -> bool { q.is_empty() || a.lower().contains(
 /// already exited, and plumbing, show under "All". Containers' own units are listed as containers.
 pub fn State.shown_units(s: State) -> Vec<Unit> {
     let out: Vec<Unit> = []
-    let .Some(inv) = s.inventory else { return out }
+    let .Some(inv) = s.here().inventory else { return out }
     let q = s.filter.trim().lower()
     for u in inv.units {
         if inv.owns_unit(u.name) { continue }
-        let app = u.is_failed() || s.touched.contains(u.name) || (!is_system_unit(u.name) && u.is_long_running())
+        let app = u.is_failed() || s.here().touched.contains(u.name) || (!is_system_unit(u.name) && u.is_long_running())
         if (s.show_all || app) && matches(q, u.name, u.description) { out.push(u.clone()) }
     }
     out
@@ -222,10 +258,10 @@ fn services_page(mut v: ui.View<Msg>, s: State, k: Look) {
             }
             segments(mut v, "scope", k, ["Apps", "All"], if s.show_all { 1 } else { 0 }, 100.0) { i => .ShowAll(i == 1) }
             gap_x(mut v, "gap")
-            if s.inventory is .Some(inv) && inv.docker { button(mut v, "add", k, .Contrast, "plus", "Add container", s.is_online(), .OpenAdd) }
+            if s.here().inventory is .Some(inv) && inv.docker { button(mut v, "add", k, .Contrast, "plus", "Add container", s.is_online(), .OpenAdd) }
         }
-        let .Some(inv) = s.inventory else {
-            empty(mut v, "empty", k, "Loading services", s.inventory_error ?? "Asking systemd and Docker…")
+        let .Some(inv) = s.here().inventory else {
+            empty(mut v, "empty", k, "Loading services", s.here().inventory_error ?? "Asking systemd and Docker…")
             return
         }
         if inv.docker {
@@ -281,8 +317,13 @@ fn list_row(mut v: ui.View<Msg>, key: str, k: Look, t: Tone, title: str, badge: 
     }
 }
 
+/// Shown only when a web page was found; see `PROBE_SCRIPT`.
+fn link_button(mut v: ui.View<Msg>, s: State, k: Look, key: str, name: str) {
+    if s.here().links.get_view(key) is .Some(url) { icon_button(mut v, "open", k, "safari", "Open $name · $url", true, .OpenLink(key.clone())) }
+}
+
 fn container_row(mut v: ui.View<Msg>, s: State, k: Look, c: Container) {
-    let busy = s.busy.contains("ctr:${c.name}")
+    let busy = s.here().busy.contains("ctr:${c.name}")
     let ready = !busy && s.is_online()
     let t: Tone = if c.is_running() {
         if c.health == "unhealthy" { .Warn } else { .Good }
@@ -292,6 +333,7 @@ fn container_row(mut v: ui.View<Msg>, s: State, k: Look, c: Container) {
     if !c.cpu.is_empty() { sub = "$sub  ·  ${c.cpu} CPU · ${c.mem}" }
     let own = c.unit.is_none()
     list_row(mut v, "ctr-${c.name}", k, t, c.name, if own { "" } else { "systemd" }, sub, busy) { mut v =>
+        link_button(mut v, s, k, "ctr:${c.name}", c.name)
         icon_button(mut v, "logs", k, "doc.text", "Logs of ${c.name}", true, .ShowLogs(.Container(c.name.clone())))
         if c.is_running() {
             icon_button(mut v, "restart", k, "arrow.clockwise", "Restart ${c.name}", ready, .ContainerDo { name: c.name.clone(), verb: .Restart })
@@ -304,13 +346,14 @@ fn container_row(mut v: ui.View<Msg>, s: State, k: Look, c: Container) {
 }
 
 fn unit_row(mut v: ui.View<Msg>, s: State, k: Look, u: Unit) {
-    let busy = s.busy.contains("unit:${u.name}")
+    let busy = s.here().busy.contains("unit:${u.name}")
     let ready = !busy && s.is_online()
     let t: Tone = if u.is_failed() { .Bad } else if u.is_running() && (u.sub == "running" || u.sub == "listening") { .Good } else { .Idle }
     let sub = if u.sub == u.active { u.active.clone() } else { "${u.active} (${u.sub})" }
     if !u.description.is_empty() && u.description != u.name { sub = "$sub  ·  ${u.description}" }
     let short = u.short()
     list_row(mut v, "unit-${u.name}", k, t, short, if u.enabled { "enabled" } else { "" }, sub, busy) { mut v =>
+        link_button(mut v, s, k, "unit:${u.name}", short)
         icon_button(mut v, "logs", k, "doc.text", "Logs of $short", true, .ShowLogs(.Unit(u.name.clone())))
         if u.is_running() {
             icon_button(mut v, "restart", k, "arrow.clockwise", "Restart $short", ready, .UnitDo { name: u.name.clone(), verb: .Restart })
@@ -325,9 +368,27 @@ fn unit_row(mut v: ui.View<Msg>, s: State, k: Look, u: Unit) {
 
 fn alerts_page(mut v: ui.View<Msg>, s: State, k: Look) {
     v.col("alerts", page_box()) { mut v =>
-        heading(mut v, "active", k, "Active", "")
-        if s.alerts.is_empty() { callout(mut v, "clear", k, .Good, "All clear", "No rule is firing right now.") }
-        for a in s.alerts { callout(mut v, "alert-${a.id}", k, if a.severity == .Critical { .Bad } else { .Warn }, a.title, a.detail) }
+        heading(mut v, "active", k, "Active", if s.servers.len() > 1 { "On every server" } else { "" })
+        if s.alert_count() == 0 { callout(mut v, "clear", k, .Good, "All clear", "No rule is firing right now.") }
+        for i in 0..s.servers.len() { for a in s.servers[i].alerts { alert_row(mut v, s, k, i, a) } }
+
+        let quiet: Vec<Snooze> = []
+        for z in s.snoozes { if z.until > s.wall { quiet.push(z.clone()) } }
+        if !quiet.is_empty() {
+            heading(mut v, "snoozed", k, "Snoozed", "")
+            v.col("quiet", card_box(mut v, k, .Fill, 0.0, 0.0)) { mut v =>
+                for i in 0..quiet.len() {
+                    let z = quiet[i]
+                    if i > 0 { rule(mut v, "rule-$i", k) }
+                    v.row("snooze-$i", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 6.0) }) { mut v =>
+                        icon(mut v, "icon", "moon", 14.0, k.muted)
+                        fill_line(mut v, "title", if s.servers.len() > 1 { "${z.host}: ${z.title}" } else { z.title.clone() }, 13.0, ui.FACE_REGULAR, k.text)
+                        muted(mut v, "left", "${fmt_uptime((z.until - s.wall).to_f64())} left", k)
+                        button(mut v, "wake", k, .Ghost, "", "Wake", true, .Unsnooze { host: z.host.clone(), alert: z.id.clone() })
+                    }
+                }
+            }
+        }
 
         heading(mut v, "history", k, "History", "This session · new alerts also post a macOS notification")
         v.col("log", card_box(mut v, k, .Fill, 0.0, 0.0)) { mut v =>
@@ -335,32 +396,75 @@ fn alerts_page(mut v: ui.View<Msg>, s: State, k: Look) {
             if n == 0 { empty(mut v, "empty", k, "Nothing yet", "Alerts appear here as they fire and clear.") }
             for i in 0..std.num.min<u64>(n, 50) {
                 let e = s.alert_log[n - 1 - i]
+                let who = if s.servers.len() > 1 { "${e.server}: " } else { "" }
                 if i > 0 { rule(mut v, "rule-$i", k) }
                 v.row("event-$i", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
                     dot(mut v, "dot", k, if e.resolved { .Good } else if e.alert.severity == .Critical { .Bad } else { .Warn })
-                    fill_line(mut v, "title", if e.resolved { "Cleared: ${e.alert.title}" } else { e.alert.title.clone() }, 13.0, ui.FACE_REGULAR, k.text)
+                    fill_line(mut v, "title", if e.resolved { "Cleared: ${who}${e.alert.title}" } else { "${who}${e.alert.title}" }, 13.0, ui.FACE_REGULAR, k.text)
                     muted(mut v, "ago", fmt_ago(monus(s.now, e.at) / SECOND), k)
                 }
             }
         }
-        v.col("rules", card_box(mut v, k, .Fill, 16.0, 10.0)) { mut v =>
-            line(mut v, "title", "Rules", 12.0, ui.FACE_MEDIUM, k.muted)
-            let rules = [
-                ("Unreachable", "$OFFLINE_AFTER failed polls in a row"),
-                ("Temperature", "warning ≥ ${fixed(TEMP_WARN, 0)} °C, critical ≥ ${fixed(TEMP_CRIT, 0)} °C"),
-                ("Disk", "warning ≥ ${fixed(DISK_WARN, 0)}%, critical ≥ ${fixed(DISK_CRIT, 0)}% on any mount"),
-                ("Memory", "warning ≥ ${fixed(MEM_WARN, 0)}%"),
-                ("Load", "5-minute load > ${fixed(LOAD_FACTOR, 1)}× cores"),
-                ("Services", "any failed systemd unit, any unhealthy container"),
-                ("Power", "under-voltage alarm from the firmware"),
-            ]
-            for (name, what) in rules {
-                v.row("rule-$name", ui.Box { gap: 12.0 }) { mut v =>
-                    let st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(ink(k.text)) })
-                    v.text_box("name", name, .Fixed { pt: 110.0 }, .Fixed { pt: line_h(13.0) }, st)
-                    fill_line(mut v, "what", what, 13.0, ui.FACE_REGULAR, k.muted)
-                }
+        v.col("rules", card_box(mut v, k, .Fill, 16.0, 6.0)) { mut v =>
+            v.row("head", mid(8.0)) { mut v =>
+                fill_line(mut v, "title", "Rules, for every server", 12.0, ui.FACE_MEDIUM, k.muted)
+                button(mut v, "reset", k, .Ghost, "", "Reset", true, .ResetLimits)
             }
+            let l = s.limits
+            rule_row(mut v, k, "Temperature", "of the CPU") { mut v =>
+                stepper(mut v, "warn", k, "warning", "${fixed(l.temp_warn, 0)} °C", .TempWarn)
+                stepper(mut v, "crit", k, "critical", "${fixed(l.temp_crit, 0)} °C", .TempCrit)
+            }
+            rule_row(mut v, k, "Disk", "used, on any mount") { mut v =>
+                stepper(mut v, "warn", k, "warning", "${fixed(l.disk_warn, 0)}%", .DiskWarn)
+                stepper(mut v, "crit", k, "critical", "${fixed(l.disk_crit, 0)}%", .DiskCrit)
+            }
+            rule_row(mut v, k, "Memory", "used") { mut v => stepper(mut v, "warn", k, "warning", "${fixed(l.mem_warn, 0)}%", .Memory) }
+            rule_row(mut v, k, "Load", "over 5 minutes, times the cores") { mut v => stepper(mut v, "warn", k, "warning", "${fixed(l.load, 1)}×", .Load) }
+            rule_row(mut v, k, "Unreachable", "$OFFLINE_AFTER failed polls in a row") { mut _v => }
+            rule_row(mut v, k, "Services", "any failed systemd unit, any unhealthy container") { mut _v => }
+            rule_row(mut v, k, "Power", "under-voltage alarm from the firmware") { mut _v => }
         }
+    }
+}
+
+const HOUR_S: i64 = 3600
+
+fn alert_row(mut v: ui.View<Msg>, s: State, k: Look, at: u64, a: Alert) {
+    let id = s.servers[at].id
+    let bad = a.severity == .Critical
+    let st = v.style(ui.Style {
+        bg: .Some(ink(if bad { k.bad_bg } else { k.warn_bg })), border_w: 1.0, border: .Some(ink(if bad { k.bad_border } else { k.warn_border })), radius: 8.0, pad: ui.Insets.xy(16.0, 10.0)
+    })
+    v.row("alert-$id-${a.id}", ui.Box { style: st, gap: 8.0, align: .Center }) { mut v =>
+        icon(mut v, "icon", "exclamationmark.triangle", 16.0, if bad { k.bad } else { k.warn })
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            para(mut v, "title", s.tagged(at, a.title), 13.0, ui.FACE_MEDIUM, if bad { k.bad } else { k.warn })
+            para(mut v, "detail", a.detail, 12.0, ui.FACE_REGULAR, k.text)
+        }
+        icon(mut v, "moon", "moon", 14.0, k.muted)
+        for (key, label, secs) in [("hour", "1 hour", HOUR_S), ("day", "1 day", 24 * HOUR_S), ("week", "1 week", WEEK_S)] {
+            button(mut v, key, k, .Neutral, "", label, true, .Snooze { server: id, alert: a.id.clone(), secs })
+        }
+    }
+}
+
+fn rule_row(mut v: ui.View<Msg>, k: Look, name: str, what: str, body: |mut ui.View<Msg>| -> ()) {
+    v.row("rule-$name", ui.Box { h: .Fixed { pt: 30.0 }, gap: 12.0, align: .Center }) { mut v =>
+        let st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(ink(k.text)) })
+        v.text_box("name", name, .Fixed { pt: 100.0 }, .Fixed { pt: line_h(13.0) }, st)
+        fill_line(mut v, "what", what, 13.0, ui.FACE_REGULAR, k.muted)
+        body(mut v)
+    }
+}
+
+/// A limit with its − and + buttons.
+fn stepper(mut v: ui.View<Msg>, key: str, k: Look, name: str, value: str, which: Limit) {
+    v.row(key, ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+        muted(mut v, "name", name, k)
+        icon_button(mut v, "down", k, "minus", "Lower", true, .Nudge { which, up: false })
+        let st = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center), color: .Some(ink(k.text)) })
+        v.text_box("value", value, .Fixed { pt: 50.0 }, .Fixed { pt: line_h(13.0) }, st)
+        icon_button(mut v, "up", k, "plus", "Raise", true, .Nudge { which, up: true })
     }
 }

@@ -27,6 +27,7 @@ pub enum Modal {
     Power
     RemoveContainer(str)
     AddContainer
+    Servers
 }
 
 @derive(Copy, Eq)
@@ -62,6 +63,7 @@ pub struct Toast {
 }
 
 pub struct AlertEvent {
+    server: str
     alert: Alert
     resolved: bool
     at: u64
@@ -74,17 +76,34 @@ pub enum Job {
     Logs { seq: u64, src: LogSource, level: u64 }
     /// Poll now; `inventory` also refreshes services and containers.
     Refresh { inventory: bool }
-    /// A macOS notification banner.
-    Notify { title: str, body: str }
+    /// A macOS notification banner about the server called `from`.
+    Notify { from: str, title: str, body: str }
+    /// A web page, in the default browser.
+    Open { url: str }
     /// An SSH session in kitty or Terminal.app.
     ExternalTerminal
 }
+
+/// A job and the id of the server it is for.
+pub struct Post { to: u64, job: Job }
+
+/// A finished minute to add to the history kept on disk.
+pub struct Record { host: str, minute: Minute }
 
 @derive(Copy, Eq)
 pub enum FormField { Name, Image, Ports, Volumes, Env }
 
 pub struct State {
-    host: str
+    /// Never empty.
+    servers: Vec<Server>
+    /// The one on screen.
+    at: u64 = 0
+    next_id: u64 = 1
+    limits: Limits = Limits {}
+    snoozes: Vec<Snooze> = []
+    /// The saved server list, when `HOMELAB_HOST` stands in for it.
+    kept_servers: Option<Vec<str>> = .None
+
     page: Page = .Overview
     dark: bool = true
     sidebar_open: bool = true
@@ -96,29 +115,20 @@ pub struct State {
     win_h: f32 = 760.0
     /// kitty.app is installed.
     kitty: bool = false
-    /// Monotonic clock, refreshed every turn.
+    /// Monotonic and Unix clocks, refreshed every turn.
     now: u64 = 0
+    wall: i64 = 0
     tz_offset: i64 = 0
 
-    // Connection and metrics.
-    metrics: Metrics = Metrics {}
-    /// None until the first poll answers.
-    online: Option<bool> = .None
-    failures: u64 = 0
-    last_error: Option<str> = .None
-    last_ok: Option<u64> = .None
-    power: Option<Power> = .None
+    // Overview.
+    range: Range = .Live
+    procs_by_mem: bool = false
     /// The hovered chart and sample.
     hover: Option<(u64, u64)> = .None
 
     // Services.
-    inventory: Option<Inventory> = .None
-    inventory_error: Option<str> = .None
-    /// Units the user acted on, kept visible after they stop.
-    touched: Set<str> = Set.new()
     show_all: bool = false
     filter: str = ""
-    busy: Set<str> = Set.new()
     form: NewContainer = NewContainer {}
     form_error: Option<str> = .None
 
@@ -132,15 +142,10 @@ pub struct State {
     log_follow: bool = false
     log_picker: bool = false
 
-    // Alerts.
-    alerts: Vec<Alert> = []
+    /// Alerts of every server as they fired and cleared, oldest first.
     alert_log: Vec<AlertEvent> = []
-    alerts_primed: bool = false
 
     // Terminal.
-    term: Option<vt.Terminal> = .None
-    term_alive: bool = false
-    term_error: Option<str> = .None
     term_focused: bool = false
     /// Rows and columns that fit the terminal's area, and one cell's measured width.
     term_rows: u64 = 30
@@ -150,12 +155,15 @@ pub struct State {
     term_wheel: f32 = 0.0
 
     modal: Option<Modal> = .None
+    /// The host typed in the Servers dialog.
+    new_host: str = ""
     toasts: Vec<Toast> = []
     toast_seq: u64 = 0
 
     // Requests that `main.blood` carries out between frames.
-    outbox: Vec<Job> = []
-    term_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    outbox: Vec<Post> = []
+    records: Vec<Record> = []
+    want_save: bool = false
     want_term: bool = false
     want_reconnect: bool = false
     want_paste: bool = false
@@ -170,35 +178,142 @@ pub struct State {
     want_bottom: bool = false
 }
 
+/// The state for `hosts`, or for the default server when there are none.
+pub fn State.new(hosts: Vec<str>) -> State {
+    let s = State { servers: [] }
+    for h in hosts { let _ = s.add_host(h) }
+    if s.servers.is_empty() { let _ = s.add_host("jellypi") }
+    s.at = 0
+    s
+}
+
+/// What to save for the next run.
+pub fn State.settings(s: State) -> Settings {
+    let hosts: Vec<str> = []
+    for v in s.servers { hosts.push(v.host.clone()) }
+    Settings { servers: if s.kept_servers is .Some(k) { k.clone() } else { hosts }, limits: s.limits.clone(), snoozes: s.snoozes.clone() }
+}
+
+// ---------------------------------------------------------------- servers
+
+/// The server on screen.
+pub fn State.here(s: State) -> view Server { s.servers[s.at] }
+
+pub fn State.index_of(s: State, id: u64) -> Option<u64> {
+    for i in 0..s.servers.len() { if s.servers[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Adds a server and shows it, or says why not.
+fn State.add_host(mut s: State, raw: str) -> Result<u64, str> {
+    let host = safe_name(raw)?
+    for v in s.servers { if v.host == host { return .Err("$host is already in the list") } }
+    s.servers.push(Server { id: s.next_id, host })
+    s.next_id += 1
+    .Ok(s.servers.len() - 1)
+}
+
+pub fn State.add_server(mut s: State) {
+    let raw = s.new_host.clone()
+    match s.add_host(raw) {
+        .Ok(i) => {
+            s.new_host = ""
+            s.form_error = .None
+            s.want_save = true
+            s.select(s.servers[i].id)
+        }
+        .Err(e) => s.form_error = .Some(e.clone())
+    }
+}
+
+pub fn State.remove_server(mut s: State, id: u64) {
+    if s.servers.len() < 2 { return }
+    let .Some(i) = s.index_of(id) else { return }
+    let shown = s.here().id
+    let _ = try s.servers.remove(i)
+    s.want_save = true
+    if s.index_of(shown) is .Some(at) {
+        s.at = at
+        return
+    }
+    s.at = 0
+    s.arrive()
+}
+
+pub fn State.select(mut s: State, id: u64) {
+    let .Some(i) = s.index_of(id) else { return }
+    // A dialog names the server it was opened for; it must not act on another one.
+    s.modal = .None
+    if i == s.at { return }
+    s.at = i
+    s.arrive()
+}
+
+/// Drops what the page showed of another server, and asks for this one's.
+fn State.arrive(mut s: State) {
+    s.hover = .None
+    s.log_src = .System
+    s.log_lines = []
+    s.log_error = .None
+    s.log_loading = false
+    s.log_picker = false
+    // An answer still on its way is for the other server.
+    s.log_seq += 1
+    s.term_wheel = 0.0
+    let page = s.page
+    s.go(page)
+}
+
+/// The name of server `i`, with its SSH host when another server goes by the same name.
+pub fn State.label(s: State, i: u64) -> str {
+    let name = s.servers[i].name()
+    for j in 0..s.servers.len() { if j != i && s.servers[j].name() == name { return "$name (${s.servers[i].host})" } }
+    name
+}
+
+/// `text`, with the server's name in front when there are several.
+pub fn State.tagged(s: State, i: u64, text: str) -> str { if s.servers.len() > 1 { "${s.label(i)}: $text" } else { text.clone() } }
+
+/// Queues a job for the server on screen.
+fn State.post(mut s: State, move job: Job) {
+    let to = s.here().id
+    s.outbox.push(Post { to, job: move job })
+}
+
+/// Whether the poll of server `i` should list its processes: only while they show.
+pub fn State.wants_procs(s: State, i: u64) -> bool { i == s.at && s.page == .Overview && s.window_open }
+
 // ---------------------------------------------------------------- from the background
 
-pub fn State.on_sample(mut s: State, move res: Result<Sample, str>, at: u64) {
+pub fn State.on_sample(mut s: State, i: u64, move res: Result<Sample, str>, at: u64) {
     s.now = std.num.max<u64>(s.now, at)
     match move res {
         .Ok(x) => {
             // Back after a restart, or switched on again: the uptime counter restarted.
-            if s.power.is_some() && x.uptime_s < 600.0 {
-                s.power = .None
+            if s.servers[i].power.is_some() && x.uptime_s < 600.0 {
+                s.servers[i].power = .None
                 s.toast(true, "Server is back", "${x.host} started again")
             }
-            s.metrics.add(move x, at)
-            s.online = .Some(true)
-            s.failures = 0
-            s.last_error = .None
-            s.last_ok = .Some(at)
+            s.servers[i].metrics.add(move x, at)
+            s.servers[i].online = .Some(true)
+            s.servers[i].failures = 0
+            s.servers[i].last_error = .None
+            s.servers[i].last_ok = .Some(at)
+            let latest = s.servers[i].metrics.latest()
+            if s.servers[i].history.add(s.wall, latest) is .Some(minute) { s.records.push(Record { host: s.servers[i].host.clone(), minute }) }
         }
         .Err(e) => {
-            s.failures += 1
-            s.last_error = .Some(move e)
-            if s.failures >= OFFLINE_AFTER || s.online.is_none() { s.online = .Some(false) }
+            s.servers[i].failures += 1
+            s.servers[i].last_error = .Some(move e)
+            if s.servers[i].failures >= OFFLINE_AFTER || s.servers[i].online.is_none() { s.servers[i].online = .Some(false) }
         }
     }
-    s.reevaluate()
+    s.reevaluate(i)
     s.prune_toasts()
-    if s.log_follow && s.page == .Logs && !s.log_loading { s.fetch_logs() }
+    if i == s.at && s.log_follow && s.page == .Logs && !s.log_loading { s.fetch_logs() }
 }
 
-pub fn State.is_online(s: State) -> bool { s.online == .Some(true) }
+pub fn State.is_online(s: State) -> bool { s.here().is_online() }
 
 fn has_unit(units: Vec<Unit>, name: str) -> bool {
     for u in units {
@@ -207,43 +322,53 @@ fn has_unit(units: Vec<Unit>, name: str) -> bool {
     false
 }
 
-pub fn State.on_inventory(mut s: State, move res: Result<Inventory, str>) {
+pub fn State.on_inventory(mut s: State, i: u64, move res: Result<Inventory, str>) {
     match move res {
         .Ok(inv) => {
             // Keep units the user stopped visible, so they can start them again.
-            if s.inventory is .Some(old) {
+            if s.servers[i].inventory is .Some(old) {
                 for u in old.units {
-                    if s.touched.contains(u.name) && !has_unit(inv.units, u.name) {
+                    if s.servers[i].touched.contains(u.name) && !has_unit(inv.units, u.name) {
                         inv.units.push(Unit { active: "inactive", sub: "dead", ..u.clone() })
                     }
                 }
                 inv.units.sort_by { a, b => std.text.cmp(a.name, b.name) }
             }
-            s.inventory = .Some(move inv)
-            s.inventory_error = .None
+            let running = inv.running_names()
+            if running != s.servers[i].links_for {
+                // A service that has just started may need a while to open its port.
+                let wait: u64 = if s.servers[i].links_for.is_empty() { 0 } else { 30 * SECOND }
+                s.servers[i].links_due = .Some(s.now + wait)
+                s.servers[i].links_for = move running
+            }
+            s.servers[i].inventory = .Some(move inv)
+            s.servers[i].inventory_error = .None
         }
-        .Err(e) => s.inventory_error = .Some(move e)
+        .Err(e) => s.servers[i].inventory_error = .Some(move e)
     }
-    s.reevaluate()
+    s.reevaluate(i)
 }
 
-pub fn State.on_action_done(mut s: State, key: str, label: str, move res: Result<str, str>) {
-    let _ = s.busy.remove(key)
+pub fn State.on_action_done(mut s: State, i: u64, key: str, label: str, move res: Result<str, str>) {
+    let _ = s.servers[i].busy.remove(key)
     let power = key.starts_with("power:")
+    let title = if i == s.at { label.clone() } else { s.tagged(i, label) }
     match move res {
-        .Ok(_) => s.toast(true, label, "")
+        .Ok(_) => s.toast(true, title, "")
         .Err(e) => {
             // The connection drops as the server goes down: that's the command working.
             if power && (e.contains("closed") || e.contains("255") || e.contains("timed out")) {
-                s.toast(true, label, "")
+                s.toast(true, title, "")
                 return
             }
-            if power { s.power = .None }
-            if key == "add" {
+            if power { s.servers[i].power = .None }
+            // The form adds to the server on screen, so it reopens only for that one.
+            if key == "add" && i == s.at {
+                s.form = s.servers[i].form_sent.clone()
                 s.form_error = .Some(e.clone())
                 s.modal = .Some(.AddContainer)
             }
-            s.toast(false, "$label failed", e)
+            s.toast(false, "$title failed", e)
         }
     }
 }
@@ -261,26 +386,107 @@ pub fn State.on_logs(mut s: State, seq: u64, move res: Result<Vec<LogLine>, str>
     }
 }
 
-fn State.reevaluate(mut s: State) {
+fn State.reevaluate(mut s: State, i: u64) {
     // While a reboot or shutdown is under way, being unreachable is expected.
-    let failures: u64 = if s.power.is_some() { 0 } else { s.failures }
-    let next = evaluate(s.metrics.last, s.metrics.mem_now(), s.inventory, failures)
-    for a in next {
-        let known = false
-        for o in s.alerts { if o.id == a.id { known = true } }
-        if known { continue }
-        // Alerts already true at launch are shown, not announced.
-        if s.alerts_primed { s.outbox.push(.Notify { title: a.title.clone(), body: a.detail.clone() }) }
-        s.alert_log.push(AlertEvent { alert: a.clone(), resolved: false, at: s.now })
+    let failures: u64 = if s.servers[i].power.is_some() { 0 } else { s.servers[i].failures }
+    let v = s.servers[i]
+    let next = evaluate(v.metrics.last, v.metrics.mem_now(), v.inventory, failures, s.limits)
+    let firing: Vec<Alert> = []
+    let quiet: Vec<Alert> = []
+    for a in next { if s.is_snoozed(v.host, a) { quiet.push(a.clone()) } else { firing.push(a.clone()) } }
+    let name = s.label(i)
+    let to = v.id
+    // Alerts already true at launch are shown, not announced.
+    let announce = v.alerts_primed
+    let events: Vec<AlertEvent> = []
+    for a in firing {
+        if has_alert(v.alerts, a.id) { continue }
+        events.push(AlertEvent { server: name.clone(), alert: a.clone(), resolved: false, at: s.now })
     }
-    for o in s.alerts {
-        let still = false
-        for a in next { if a.id == o.id { still = true } }
-        if !still { s.alert_log.push(AlertEvent { alert: o.clone(), resolved: true, at: s.now }) }
+    for o in v.alerts {
+        if !has_alert(next, o.id) { events.push(AlertEvent { server: name.clone(), alert: o.clone(), resolved: true, at: s.now }) }
+    }
+    for e in move events {
+        if announce && !e.resolved {
+            s.outbox.push(Post { to, job: .Notify { from: name.clone(), title: e.alert.title.clone(), body: e.alert.detail.clone() } })
+        }
+        s.alert_log.push(e)
     }
     if s.alert_log.len() > 200 { s.alert_log = s.alert_log.slice(s.alert_log.len() - 200, s.alert_log.len()) }
-    s.alerts = move next
-    if s.metrics.last.is_some() || s.failures >= OFFLINE_AFTER { s.alerts_primed = true }
+    // A snooze ends once its alert turned critical, or one hovering around the limit would
+    // announce itself at every crossing.
+    let host = s.servers[i].host.clone()
+    for a in firing {
+        if a.severity == .Critical && s.has_snooze(host, a.id) {
+            s.drop_snooze(host, a.id)
+            s.want_save = true
+        }
+    }
+    s.servers[i].alerts = move firing
+    s.servers[i].snoozed = move quiet
+    if s.servers[i].metrics.last.is_some() || s.servers[i].failures >= OFFLINE_AFTER { s.servers[i].alerts_primed = true }
+}
+
+fn State.reevaluate_all(mut s: State) { for i in 0..s.servers.len() { s.reevaluate(i) } }
+
+// ---------------------------------------------------------------- alert settings
+
+fn State.is_snoozed(s: State, host: str, a: Alert) -> bool {
+    for z in s.snoozes {
+        if z.host == host && z.id == a.id && z.until > s.wall && (z.critical || a.severity == .Warning) { return true }
+    }
+    false
+}
+
+fn State.has_snooze(s: State, host: str, alert: str) -> bool {
+    for z in s.snoozes { if z.host == host && z.id == alert { return true } }
+    false
+}
+
+/// Keeps one alert of one server quiet for `secs`.
+pub fn State.snooze(mut s: State, id: u64, alert: str, secs: i64) {
+    let .Some(i) = s.index_of(id) else { return }
+    let host = s.servers[i].host.clone()
+    let found: Option<Alert> = .None
+    for a in s.servers[i].alerts { if a.id == alert { found = .Some(a.clone()) } }
+    if found is .Some(a) {
+        s.drop_snooze(host, alert)
+        s.snoozes.push(Snooze { host, id: a.id.clone(), title: a.title.clone(), critical: a.severity == .Critical, until: s.wall + secs })
+        s.want_save = true
+        s.reevaluate(i)
+    }
+}
+
+/// Forgets a snooze, and the expired ones with it.
+fn State.drop_snooze(mut s: State, host: str, alert: str) {
+    let keep: Vec<Snooze> = []
+    for z in s.snoozes { if z.until > s.wall && !(z.host == host && z.id == alert) { keep.push(z.clone()) } }
+    s.snoozes = move keep
+}
+
+pub fn State.unsnooze(mut s: State, host: str, alert: str) {
+    s.drop_snooze(host, alert)
+    s.want_save = true
+    for i in 0..s.servers.len() {
+        if s.servers[i].host != host { continue }
+        // Shown again at once, without announcing it as new.
+        let back: Vec<Alert> = []
+        for a in s.servers[i].snoozed { if a.id == alert { back.push(a.clone()) } }
+        s.servers[i].alerts.append_move(move back)
+        s.reevaluate(i)
+    }
+}
+
+pub fn State.nudge(mut s: State, which: Limit, up: bool) {
+    s.limits.nudge(which, up)
+    s.want_save = true
+    s.reevaluate_all()
+}
+
+pub fn State.reset_limits(mut s: State) {
+    s.limits = Limits {}
+    s.want_save = true
+    s.reevaluate_all()
 }
 
 // ---------------------------------------------------------------- user actions
@@ -308,7 +514,10 @@ pub fn State.prune_toasts(mut s: State) {
 }
 
 pub fn State.refresh(mut s: State) {
-    s.outbox.push(.Refresh { inventory: true })
+    for i in 0..s.servers.len() {
+        s.outbox.push(Post { to: s.servers[i].id, job: .Refresh { inventory: true } })
+        s.servers[i].links_due = .Some(s.now)
+    }
     if s.page == .Logs { s.fetch_logs() }
 }
 
@@ -326,14 +535,16 @@ pub fn State.go(mut s: State, page: Page) {
 }
 
 fn State.run(mut s: State, key: str, label: str, cmd: str, timeout_s: u64) {
-    if s.busy.contains(key) { return }
-    let _ = s.busy.insert(key.clone())
-    s.outbox.push(.Action { key: key.clone(), label: label.clone(), cmd: cmd.clone(), timeout_s })
+    let i = s.at
+    if s.servers[i].busy.contains(key) { return }
+    let _ = s.servers[i].busy.insert(key.clone())
+    s.post(.Action { key: key.clone(), label: label.clone(), cmd: cmd.clone(), timeout_s })
 }
 
 pub fn State.unit_action(mut s: State, unit: str, verb: Verb) {
     let .Ok(name) = safe_name(unit) else { return }
-    let _ = s.touched.insert(name.clone())
+    let i = s.at
+    let _ = s.servers[i].touched.insert(name.clone())
     let short = strip_suffix(name, ".service")
     s.run("unit:$name", "${verb.done()} $short", "sudo -n systemctl ${verb.word()} ${sh_quote(name)}", 60)
 }
@@ -341,7 +552,7 @@ pub fn State.unit_action(mut s: State, unit: str, verb: Verb) {
 pub fn State.container_action(mut s: State, name: str, verb: Verb) {
     let owner: Option<str> = .None
     let found = false
-    if s.inventory is .Some(inv) {
+    if s.here().inventory is .Some(inv) {
         for c in inv.containers {
             if c.name == name {
                 found = true
@@ -354,13 +565,26 @@ pub fn State.container_action(mut s: State, name: str, verb: Verb) {
     // A container run by a systemd unit belongs to that unit.
     if owner is .Some(unit) && verb != .Remove {
         let .Ok(safe) = safe_name(unit) else { return }
-        let _ = s.touched.insert(unit.clone())
+        let i = s.at
+        let _ = s.servers[i].touched.insert(unit.clone())
         s.run("ctr:$name", label, "sudo -n systemctl ${verb.word()} ${sh_quote(safe)}", 90)
         return
     }
     let .Ok(safe) = safe_name(name) else { return }
     let word = if verb == .Remove { "rm -f" } else { verb.word() }
     s.run("ctr:$name", label, "docker $word ${sh_quote(safe)}", 90)
+}
+
+/// Opens the web page of `unit:<name>` or `ctr:<name>`.
+pub fn State.open_link(mut s: State, key: str) {
+    let url = s.here().links.lookup(key) ?? ""
+    if !url.is_empty() { s.post(.Open { url: move url }) }
+}
+
+pub fn State.open_servers(mut s: State) {
+    s.new_host = ""
+    s.form_error = .None
+    s.modal = .Some(.Servers)
 }
 
 pub fn State.open_add(mut s: State) {
@@ -374,6 +598,8 @@ pub fn State.submit_add(mut s: State) {
         .Ok(cmd) => {
             s.form_error = .None
             s.modal = .None
+            let i = s.at
+            s.servers[i].form_sent = s.form.clone()
             // Pulling an image on a small board can take a while.
             s.run("add", "Added ${s.form.name.trim()}", cmd, 600)
         }
@@ -383,7 +609,8 @@ pub fn State.submit_add(mut s: State) {
 
 pub fn State.do_power(mut s: State, p: Power) {
     s.modal = .None
-    s.power = .Some(p)
+    let i = s.at
+    s.servers[i].power = .Some(p)
     match p {
         .Reboot => s.run("power:Reboot", "Rebooting", "sudo -n systemctl reboot", 15)
         .Shutdown => s.run("power:Shutdown", "Shutting down", "sudo -n systemctl poweroff", 15)
@@ -404,42 +631,25 @@ pub fn State.fetch_logs(mut s: State) {
     let seq = s.log_seq
     let src = s.log_src.clone()
     let level = s.log_level
-    s.outbox.push(.Logs { seq, src: move src, level })
+    s.post(.Logs { seq, src: move src, level })
 }
 
 // ---------------------------------------------------------------- derived
 
-pub fn State.name(s: State) -> str { if s.metrics.last is .Some(m) { m.host.clone() } else { s.host.clone() } }
+pub fn State.name(s: State) -> str { s.label(s.at) }
 
-pub fn State.status_text(s: State) -> str {
-    if s.power is .Some(p) { return if p == .Reboot { "Rebooting…" } else { "Shut down" } }
-    let .Some(on) = s.online else { return "Connecting…" }
-    if !on { return "Offline" }
-    if s.metrics.last is .Some(m) { "Online · up ${fmt_uptime(m.uptime_s)}" } else { "Online" }
-}
-
-pub fn State.worst_alert(s: State) -> Option<Severity> {
-    if s.alerts.is_empty() { return .None }
-    for a in s.alerts { if a.severity == .Critical { return .Some(.Critical) } }
-    .Some(.Warning)
-}
-
-/// What the Services page shows by default: running containers and long-running app services.
-pub fn State.running_count(s: State) -> Option<u64> {
-    let .Some(inv) = s.inventory else { return .None }
+/// Alerts firing now, on every server.
+pub fn State.alert_count(s: State) -> u64 {
     let n: u64 = 0
-    for c in inv.containers { if c.is_running() { n += 1 } }
-    for u in inv.units {
-        if u.is_long_running() && !is_system_unit(u.name) && !inv.owns_unit(u.name) { n += 1 }
-    }
-    .Some(n)
+    for v in s.servers { n += v.alerts.len() }
+    n
 }
 
 /// Every log source on offer. A source picked from the services page may be a plumbing unit
 /// that the list leaves out; it is added at the end.
 pub fn State.log_sources(s: State) -> Vec<LogSource> {
     let out: Vec<LogSource> = [.System]
-    if s.inventory is .Some(inv) {
+    if s.here().inventory is .Some(inv) {
         for c in inv.containers { out.push(.Container(c.name.clone())) }
         for u in inv.units {
             if !is_system_unit(u.name) || u.is_failed() { out.push(.Unit(u.name.clone())) }

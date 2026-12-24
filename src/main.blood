@@ -1,6 +1,6 @@
 /// Homelab: a small native dashboard for a server reached over SSH.
 ///
-/// `HOMELAB_HOST` picks the SSH host (default `jellypi`, from `~/.ssh/config`).
+/// Servers are added in the sidebar. `HOMELAB_HOST` stands in for the saved list for one run.
 /// Stills: `homelab --headless-daemon --snap out.png --scene services [--light]` (sample data).
 /// Without `--scene`, `--page logs` takes the still from the live server after nine seconds.
 /// `ui`'s native host reads `--headless-daemon` itself and renders offscreen.
@@ -18,7 +18,8 @@ fn spec(s: State) -> ui.app.WindowSpec {
 
 /// Draws one scene without a window or a server and writes it as a PNG.
 fn snap(path: str, scene: str, light: bool) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
-    let s = State { host: "jellypi", dark: !light }
+    let s = State.new(["jellypi"])
+    s.dark = !light
     s.fit_term()
     if !load_scene(mut s, scene) {
         std.sys.Stdio.eprintln("no scene named $scene")
@@ -64,12 +65,26 @@ fn at_tail(mut r: ui.app.Runner<ui.app.Main, Msg>, s: State, jump: bool) -> bool
 
 /// The app itself. With `still` set, it stops after a few seconds and saves a picture of `page`,
 /// to check the live app offscreen.
-fn run(host: str, home: str, kitty: bool, still: str, page: Page) -> u8 needs { ui.WindowHost, HlSys, pty.PtySys, std.os.Libc, std.sys.Clock } {
-    let s = State { host: host.clone(), kitty, dark: HlSys.dark() == 1, now: std.sys.Clock.now() }
+fn run(hosts: Vec<str>, home: str, kitty: bool, still: str, page: Page) -> u8 needs { ui.WindowHost, HlSys, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    let dir = store_dir(home)
+    // Only the app itself writes: a still must not touch its files.
+    let keeps = still.is_empty()
+    let (saved, trouble) = load_settings(dir, keeps)
+    let s = State.new(if hosts.is_empty() { saved.servers.clone() } else { hosts.clone() })
+    if !hosts.is_empty() { s.kept_servers = .Some(saved.servers.clone()) }
+    s.limits = saved.limits.clone()
+    s.snoozes = saved.snoozes.clone()
+    s.kitty = kitty
+    s.dark = HlSys.dark() == 1
+    s.now = std.sys.Clock.now()
+    s.wall = std.sys.Clock.wall().ns / 1000000000
+    if trouble is .Some(why) { s.toast(false, "Couldn't read the settings", why) }
     s.tz_offset = (try std.sys.Clock.zone_offset(std.sys.Clock.wall())).ok() ?? 0
     let begun = s.now
-    let backend = Backend { host: host.clone() }
-    let session = Session {}
+    let warned = false
+    let day = s.wall / 86400
+    let backends: Vec<Backend> = []
+    let sessions = Vec.new_linear<Session>()
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     // Closing the window keeps the app in the menu bar.
@@ -81,8 +96,10 @@ fn run(host: str, home: str, kitty: bool, still: str, page: Page) -> u8 needs { 
     let asked: u64 = 0
     let code: u8 = 0
     while r.next(mut s, |s, mut sh| declare(s, mut sh), |_, s, mut v| draw(s, mut v), |mut s, move m, mut c| update(mut s, move m, mut c)) {
-        backend.close_done()
+        for i in 0..backends.len() { backends[i].close_done() }
+        backends.retain { b => !b.retired }
         s.now = std.sys.Clock.now()
+        s.wall = std.sys.Clock.wall().ns / 1000000000
         let changed = false
         if events < 0 {
             // The app object exists once the first window does.
@@ -124,27 +141,68 @@ fn run(host: str, home: str, kitty: bool, still: str, page: Page) -> u8 needs { 
             changed = true
         }
 
+        // A server added since the last turn. Its history first: the first poll adds to it.
+        for i in 0..s.servers.len() {
+            let id = s.servers[i].id
+            if backend_of(backends, id).is_some() { continue }
+            let host = s.servers[i].host.clone()
+            s.servers[i].history = load_history(dir, host, s.wall, keeps)
+            backends.push(Backend { id, host })
+            sessions.push_linear(Session { id })
+        }
+
         // Jobs queued by the answers below go out on the same turn.
         for _ in 0..2 {
-            let jobs = std.mem.take(mut s.outbox)
-            for j in jobs { backend.submit(j.clone(), kitty) }
-            if backend.pump(mut s) { changed = true }
+            let posts = std.mem.take(mut s.outbox)
+            for p in posts {
+                if backend_of(backends, p.to) is .Some(b) { backends[b].submit(p.job.clone(), kitty) }
+            }
+            for b in 0..backends.len() { if backends[b].pump(mut s) { changed = true } }
         }
 
         // After the jobs, so that none of them reuses the descriptor of a session that ends here.
-        if s.want_reconnect && session.is_open() {
-            // The new session starts next turn, once the old descriptor is no longer watched.
-            session.stop()
-            changed = true
-        } else {
-            if s.want_reconnect || (s.want_term && !s.term_alive) {
-                session.start(mut s, home)
+        for x in 0..sessions.len() {
+            let .Some(at) = s.index_of(sessions[x].id) else { continue }
+            if at != s.at { continue }
+            if s.want_reconnect && sessions[x].is_open() {
+                // The new session starts next turn, once the old descriptor is no longer watched.
+                sessions[x].stop()
+                changed = true
+                break
+            }
+            if s.want_reconnect || (s.want_term && !s.servers[at].term_alive) {
+                sessions[x].start(mut s, at, home)
                 changed = true
             }
             s.want_term = false
             s.want_reconnect = false
+            break
         }
-        if session.pump(mut s) { changed = true }
+        for x in 0..sessions.len() {
+            if s.index_of(sessions[x].id) is .Some(at) { if sessions[x].pump(mut s, at) { changed = true } }
+        }
+
+        // Servers taken off the list. Nothing starts between here and the end of the turn.
+        for b in 0..backends.len() { if s.index_of(backends[b].id).is_none() && !backends[b].retired { backends[b].retire() } }
+        for x in 0..sessions.len() { if s.index_of(sessions[x].id).is_none() { sessions[x].stop() } }
+
+        // The app may run for weeks: old lines leave the files once a day, not only at launch.
+        if keeps && s.wall / 86400 != day {
+            day = s.wall / 86400
+            for v in s.servers { let _ = load_history(dir, v.host, s.wall, true) }
+        }
+
+        let failed = false
+        if s.want_save {
+            s.want_save = false
+            if keeps && !save_settings(dir, s.settings()) { failed = true }
+        }
+        for one in std.mem.take(mut s.records) { if keeps && !append_history(dir, one) { failed = true } }
+        if failed && !warned {
+            warned = true
+            s.toast(false, "Couldn't save", "Check $dir.")
+            changed = true
+        }
         // Without an input cursor, macOS doesn't compose Option characters (| ~ {} on French keys).
         let typing = s.term_focused && s.page == .Terminal
         if typing || composing {
@@ -177,7 +235,7 @@ fn run(host: str, home: str, kitty: bool, still: str, page: Page) -> u8 needs { 
 
         if still.is_empty() {
             let menu = s.tray_menu()
-            let tip = "Homelab · ${s.status_text()}"
+            let tip = "Homelab · ${s.summary()}"
             let sig = "${s.tray_look()}$tip$menu"
             if sig != shown {
                 HlSys.tray_set(s.tray_look(), tip, menu)
@@ -187,8 +245,9 @@ fn run(host: str, home: str, kitty: bool, still: str, page: Page) -> u8 needs { 
         }
         s.want_activate = false
 
-        s.watch = backend.fds()
-        if session.fd() is .Some(fd) { s.watch.push(fd) }
+        s.watch = []
+        for b in backends { if !b.retired { for fd in b.fds() { s.watch.push(fd) } } }
+        for x in 0..sessions.len() { if sessions[x].fd() is .Some(fd) { s.watch.push(fd) } }
         if events > 0 { s.watch.push(events) }
         if changed { r.invalidate_all() }
 
@@ -199,9 +258,14 @@ fn run(host: str, home: str, kitty: bool, still: str, page: Page) -> u8 needs { 
             break
         }
     }
-    Session.end(move session)
-    backend.stop()
+    std.Vec.drain_with(move sessions) { move x => Session.end(move x) }
+    for b in 0..backends.len() { backends[b].stop() }
     code
+}
+
+fn backend_of(all: Vec<Backend>, id: u64) -> Option<u64> {
+    for i in 0..all.len() { if all[i].id == id { return .Some(i) } }
+    .None
 }
 
 fn declare(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
@@ -211,7 +275,7 @@ fn declare(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     // Starts polls that are due, ends late jobs, and keeps "5s ago" current.
     sh.every("tick", std.time.Duration { ns: 1000000000 }, .Wake)
     // The rest of a large paste.
-    if s.term_alive && s.term_out.len() > 0 { sh.every("flush", std.time.Duration { ns: 10000000 }, .Wake) }
+    if s.here().term_alive && s.here().term_out.len() > 0 { sh.every("flush", std.time.Duration { ns: 10000000 }, .Wake) }
     for fd in s.watch { sh.fd(fd, .Wake) }
 }
 
@@ -239,8 +303,9 @@ pub fn main() -> u8 {
             return 2
         }
         if !scene.is_empty() { return snap(path, scene, light) }
-        let host = (std.sys.Env.var("HOMELAB_HOST") ?? "").trim()
+        let hosts: Vec<str> = []
+        for h in (std.sys.Env.var("HOMELAB_HOST") ?? "").split(",") { if !h.trim().is_empty() { hosts.push(h.trim()) } }
         let kitty = (try std.sys.Fs.exists("/Applications/kitty.app")).ok() ?? false
-        run(if host.is_empty() { "jellypi" } else { host }, std.sys.Env.var("HOME") ?? "/", kitty, path, page)
+        run(hosts, std.sys.Env.var("HOME") ?? "/", kitty, path, page)
     }
 }

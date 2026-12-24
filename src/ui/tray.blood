@@ -1,28 +1,54 @@
 /// The menu-bar item: status at a glance and a short menu. `native/homelab_mac.m` draws it.
 namespace homelab
 
-/// 0 when all is well, 1 for warnings, 2 for failures or no connection.
+/// 0 when all is well, 1 for warnings, 2 for failures or no connection, on any server.
 pub fn State.tray_look(s: State) -> u32 {
-    if s.online == .Some(false) && s.power.is_none() { return 2 }
-    let .Some(worst) = s.worst_alert() else { return 0 }
-    if worst == .Critical { 2 } else { 1 }
+    let look: u32 = 0
+    for v in s.servers {
+        if v.online == .Some(false) && v.power.is_none() { return 2 }
+        if v.worst_alert() is .Some(worst) { look = std.num.max<u32>(look, if worst == .Critical { 2 } else { 1 }) }
+    }
+    look
+}
+
+/// One line about every server.
+pub fn State.summary(s: State) -> str {
+    if s.servers.len() == 1 { return s.here().status_text() }
+    let up: u64 = 0
+    for v in s.servers { if v.is_online() { up += 1 } }
+    "$up of ${s.servers.len()} servers online"
+}
+
+fn Server.figures(v: Server) -> str {
+    let .Some(m) = v.metrics.last else { return "" }
+    let parts: Vec<str> = []
+    if v.metrics.cpu_now() is .Some(x) { parts.push("CPU ${fixed(x, 0)}%") }
+    if v.metrics.mem_now() is .Some(x) { parts.push("Mem ${fixed(x, 0)}%") }
+    if m.temp_c is .Some(x) { parts.push("${fixed(x, 0)} °C") }
+    std.text.join(parts, "  ·  ")
 }
 
 /// One item per line, as `event<TAB>title`; see `hl_tray_set`.
 pub fn State.tray_menu(s: State) -> str {
-    let out = "\t${one_line(s.name())} · ${s.status_text()}"
-    if s.metrics.last is .Some(m) {
-        let parts = ""
-        if s.metrics.cpu_now() is .Some(x) { parts = "CPU ${fixed(x, 0)}%" }
-        if s.metrics.mem_now() is .Some(x) { parts = "$parts${if parts.is_empty() { "" } else { "  ·  " }}Mem ${fixed(x, 0)}%" }
-        if m.temp_c is .Some(x) { parts = "$parts${if parts.is_empty() { "" } else { "  ·  " }}${fixed(x, 0)} °C" }
-        if !parts.is_empty() { out = "$out\n\t$parts" }
+    let many = s.servers.len() > 1
+    let rows: Vec<str> = []
+    for i in 0..s.servers.len() {
+        let v = s.servers[i]
+        // With several servers, a click shows the one picked.
+        rows.push("${if many { "server:${v.id}" } else { "" }}\t${one_line(s.label(i))} · ${v.status_text()}")
+        let figures = v.figures()
+        if !figures.is_empty() { rows.push("\t$figures") }
     }
-    if s.alerts.is_empty() { out = "$out\n\tNo alerts" }
-    for i in 0..std.num.min<u64>(s.alerts.len(), 4) {
-        out = "$out\nalerts\t${if s.alerts[i].severity == .Critical { "●" } else { "○" }} ${one_line(s.alerts[i].title)}"
+    let shown: u64 = 0
+    for i in 0..s.servers.len() {
+        for a in s.servers[i].alerts {
+            if shown < 4 { rows.push("alerts\t${if a.severity == .Critical { "●" } else { "○" }} ${one_line(s.tagged(i, a.title))}") }
+            shown += 1
+        }
     }
-    "$out\n\nopen\tOpen Homelab\nterminal\tTerminal\nrefresh\tRefresh\n\nlogin\tOpen at Login\nquit\tQuit Homelab"
+    if shown == 0 { rows.push("\tNo alerts") }
+    if shown > 4 { rows.push("alerts\t${shown - 4} more") }
+    "${std.text.join(rows, "\n")}\n\nopen\tOpen Homelab\nterminal\tTerminal\nrefresh\tRefresh\n\nlogin\tOpen at Login\nquit\tQuit Homelab"
 }
 
 /// Names come from the server; a tab or line break in one must not add menu items.
@@ -44,6 +70,10 @@ pub fn State.on_event(mut s: State, event: str) {
             s.toast(false, "Allow Homelab in System Settings", "General → Login Items, then try again.")
         }
         _ => {
+            if event.starts_with("server:") && parse_u64_opt(strip_prefix(event, "server:")) is .Some(id) {
+                s.select(id)
+                s.show_window()
+            }
             if event.starts_with("login:error ") {
                 s.show_window()
                 s.toast(false, "Couldn't change Open at Login", strip_prefix(event, "login:error "))
@@ -63,19 +93,20 @@ fn State.show_page(mut s: State, p: Page) {
 }
 
 test "the menu shows status, alerts and actions" {
-    let s = State { host: "pi" }
+    let s = State.new(["pi"])
     assert s.tray_look() == 0
     assert s.tray_menu().starts_with("\tpi · Connecting…\n\tNo alerts\n\nopen\t")
     assert load_scene(mut s, "alerts")
     assert s.tray_look() == 1
     assert s.tray_menu().contains("\nalerts\t○ /mnt/usb is 92% full\n")
-    s.on_sample(.Err("x"), 900 * SECOND)
-    s.on_sample(.Err("x"), 903 * SECOND)
+    s.on_sample(0, .Err("x"), 900 * SECOND)
+    s.on_sample(0, .Err("x"), 903 * SECOND)
     assert s.tray_look() == 2
 }
 
 test "menu events reach the state" {
-    let s = State { host: "pi", window_open: false }
+    let s = State.new(["pi"])
+    s.window_open = false
     s.on_event("terminal")
     assert s.window_open && s.want_activate && s.want_term && s.page == .Terminal
     s.on_event("quit")

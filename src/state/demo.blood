@@ -1,7 +1,7 @@
 /// Sample data for headless scenes (`--scene NAME`), so the UI can be checked without a server.
 namespace homelab
 
-pub const SCENES: [str; 8] = ["overview", "services", "logs", "alerts", "power", "add", "offline", "terminal"]
+pub const SCENES: [str; 10] = ["overview", "services", "logs", "alerts", "power", "add", "offline", "terminal", "history", "servers"]
 
 fn wobble(i: u64, amp: f64, speed: f64) -> f64 { std.f64.sin(i.to_f64() * speed) * amp }
 
@@ -25,7 +25,15 @@ disk=/mnt/usb 1000185266176 923082424320
 disk=/mnt/usb1 1998309031936 1799200583680
 net=$rx ${i * 120000}
 failed=
-undervolt=0")
+undervolt=0
+page=4096
+proc=842 ${i * 21} 74800 jellyfin
+proc=826 ${i * 9} 9100 aria2c
+proc=812 ${i * 4} 14200 tailscaled
+proc=827 $i 4300 python3
+proc=1 ${i / 4} 3100 systemd
+proc=733 0 2100 sshd
+proc=35 ${i / 3} 0 kworker/u9:2-events")
 }
 
 const DEMO_INVENTORY: str = r#"@@docker
@@ -63,19 +71,45 @@ const DEMO_TERM: str = "\x1b[1;32mpi@raspberrypi\x1b[0m:\x1b[1;34m~\x1b[0m$$ sys
 \x1b[7m reversed \x1b[0m \x1b[2mdim\x1b[0m \x1b[43;30m on yellow \x1b[0m \x1b[38;5;208m256 colours\x1b[0m wide: 界 é\r
 \x1b[1;32mpi@raspberrypi\x1b[0m:\x1b[1;34m~\x1b[0m$$ "
 
+/// A week with a quiet night, busy evenings and a day when this Mac slept.
+fn demo_history(wall: i64) -> History {
+    let h = History {}
+    let start = wall / 60 * 60 - WEEK_S
+    for i in 0..10080u64 {
+        if i > 4300 && i < 5400 { continue }
+        let day = wobble(i, 1.0, 0.00436).to_f32()
+        let fast = wobble(i, 1.0, 0.05).to_f32()
+        h.minutes.push(Minute { at: start + i.to_i64() * 60, values: [24.0 + 16.0 * day + 6.0 * fast, 47.0 + 5.0 * day, 52.0 + 6.0 * day + fast, 1400000.0 + 1100000.0 * day, 300000.0 + 90000.0 * fast] })
+    }
+    h
+}
+
 /// Fills the state for scene `name`; false when there is no such scene.
 pub fn load_scene(mut s: State, name: str) -> bool {
     let known = false
     for x in SCENES { if x == name { known = true } }
     if !known { return false }
+    s.wall = 1797300000
     if name == "offline" {
-        s.online = .Some(false)
-        s.failures = 3
-        s.last_error = .Some("ssh: connect to host 192.0.2.10 port 22: Operation timed out")
+        s.servers[0].online = .Some(false)
+        s.servers[0].failures = 3
+        s.servers[0].last_error = .Some("ssh: connect to host 192.0.2.10 port 22: Operation timed out")
         return true
     }
-    for i in 0..60 { s.on_sample(demo_sample(i), (i + 1) * 3 * SECOND) }
-    s.on_inventory(.Ok(parse_inventory(DEMO_INVENTORY)))
+    for i in 0..60 { s.on_sample(0, demo_sample(i), (i + 1) * 3 * SECOND) }
+    s.on_inventory(0, .Ok(parse_inventory(DEMO_INVENTORY)))
+    s.servers[0].links = web_links("8096 http://192.0.2.10:8096/\n8081 http://192.0.2.10:8081/", [OpenPort { key: "ctr:jellyfin", port: 8096 }, OpenPort { key: "unit:ariang.service", port: 8081 }])
+    if name == "history" {
+        s.servers[0].history = demo_history(s.wall)
+        s.range = .Week
+    }
+    if name == "servers" {
+        let _ = s.add_host("nas")
+        s.servers[1].online = .Some(false)
+        s.servers[1].failures = 3
+        s.reevaluate(1)
+        s.open_servers()
+    }
     if name == "services" || name == "add" { s.page = .Services }
     if name == "add" { s.open_add() }
     if name == "power" { s.modal = .Some(.Power) }
@@ -88,10 +122,11 @@ pub fn load_scene(mut s: State, name: str) -> bool {
         s.page = .Terminal
         let t = new_screen(s.term_rows, s.term_cols)
         t.feed_str(DEMO_TERM)
-        s.term = .Some(move t)
-        s.term_alive = true
+        s.servers[0].term = .Some(move t)
+        s.servers[0].term_alive = true
         s.term_focused = true
     }
     s.outbox.clear()
+    s.want_save = false
     true
 }

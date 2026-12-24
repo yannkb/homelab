@@ -9,83 +9,83 @@ priv fn count_log(s: State, id: str) -> u64 {
 }
 
 test "a dropped connection during reboot counts as success" {
-    let s = State { host: "pi" }
+    let s = State.new(["pi"])
     s.do_power(.Reboot)
-    assert s.busy.contains("power:Reboot")
-    s.on_action_done("power:Reboot", "Rebooting", .Err("Connection to pi closed by remote host."))
-    assert s.busy.len() == 0
+    assert s.servers[0].busy.contains("power:Reboot")
+    s.on_action_done(0, "power:Reboot", "Rebooting", .Err("Connection to pi closed by remote host."))
+    assert s.servers[0].busy.len() == 0
     assert s.toasts[0].ok
     // Still waiting for the server to come back.
-    assert s.power.is_some()
+    assert s.servers[0].power.is_some()
     // While rebooting, failed polls are expected and raise no offline alert.
-    s.on_sample(.Err("timed out"), SECOND)
-    s.on_sample(.Err("timed out"), 2 * SECOND)
-    assert s.alerts.is_empty()
-    assert s.status_text() == "Rebooting…"
-    s.on_sample(tiny_sample(), 3 * SECOND)
-    assert s.power.is_none()
+    s.on_sample(0, .Err("timed out"), SECOND)
+    s.on_sample(0, .Err("timed out"), 2 * SECOND)
+    assert s.servers[0].alerts.is_empty()
+    assert s.here().status_text() == "Rebooting…"
+    s.on_sample(0, tiny_sample(), 3 * SECOND)
+    assert s.servers[0].power.is_none()
 }
 
 test "a real power failure is reported" {
-    let s = State { host: "pi" }
-    s.power = .Some(.Shutdown)
-    s.on_action_done("power:Shutdown", "Shutting down", .Err("sudo: a password is required"))
+    let s = State.new(["pi"])
+    s.servers[0].power = .Some(.Shutdown)
+    s.on_action_done(0, "power:Shutdown", "Shutting down", .Err("sudo: a password is required"))
     assert !s.toasts[0].ok
-    assert s.power.is_none()
+    assert s.servers[0].power.is_none()
 }
 
 test "a failed add reopens the form with the error" {
-    let s = State { host: "pi" }
-    s.on_action_done("add", "Added web", .Err("Unable to find image 'nope:latest'"))
+    let s = State.new(["pi"])
+    s.on_action_done(0, "add", "Added web", .Err("Unable to find image 'nope:latest'"))
     assert s.modal == .Some(.AddContainer)
     assert (s.form_error ?? "").contains("nope")
 }
 
 test "invalid add input never leaves the form" {
-    let s = State { host: "pi" }
+    let s = State.new(["pi"])
     s.open_add()
     s.form.name = "my app"
     s.form.image = "nginx"
     s.submit_add()
     assert s.modal == .Some(.AddContainer)
     assert s.form_error.is_some()
-    assert s.busy.len() == 0 && s.outbox.is_empty()
+    assert s.servers[0].busy.len() == 0 && s.outbox.is_empty()
     s.form.name = "web"
     s.submit_add()
     assert s.modal.is_none()
-    assert s.busy.contains("add") && s.outbox.len() == 1
+    assert s.servers[0].busy.contains("add") && s.outbox.len() == 1
 }
 
 test "going offline takes two failures and alerts once" {
-    let s = State { host: "pi" }
-    s.on_sample(tiny_sample(), SECOND)
-    s.on_sample(.Err("timed out"), 4 * SECOND)
-    assert s.online == .Some(true)
-    s.on_sample(.Err("timed out"), 7 * SECOND)
-    assert s.online == .Some(false)
-    assert s.alerts.len() == 1
-    s.on_sample(.Err("timed out"), 10 * SECOND)
+    let s = State.new(["pi"])
+    s.on_sample(0, tiny_sample(), SECOND)
+    s.on_sample(0, .Err("timed out"), 4 * SECOND)
+    assert s.servers[0].online == .Some(true)
+    s.on_sample(0, .Err("timed out"), 7 * SECOND)
+    assert s.servers[0].online == .Some(false)
+    assert s.servers[0].alerts.len() == 1
+    s.on_sample(0, .Err("timed out"), 10 * SECOND)
     assert count_log(s, "offline") == 1
     // One banner for the one alert; it clears when the server answers.
     assert s.outbox.len() == 1
-    s.on_sample(tiny_sample(), 13 * SECOND)
-    assert s.alerts.is_empty() && count_log(s, "offline") == 2
+    s.on_sample(0, tiny_sample(), 13 * SECOND)
+    assert s.servers[0].alerts.is_empty() && count_log(s, "offline") == 2
 }
 
 test "a unit stopped here stays listed" {
-    let s = State { host: "pi" }
-    s.on_inventory(.Ok(parse_inventory("@@units\nfoo.service loaded active running Foo\n")))
+    let s = State.new(["pi"])
+    s.on_inventory(0, .Ok(parse_inventory("@@units\nfoo.service loaded active running Foo\n")))
     s.unit_action("foo.service", .Stop)
     // A second click while the first runs does nothing.
     s.unit_action("foo.service", .Stop)
     assert s.outbox.len() == 1
-    s.on_inventory(.Ok(parse_inventory("@@units\n")))
-    let .Some(inv) = s.inventory else { fail std.NotFound {} }
+    s.on_inventory(0, .Ok(parse_inventory("@@units\n")))
+    let .Some(inv) = s.servers[0].inventory else { fail std.NotFound {} }
     assert inv.units.len() == 1 && inv.units[0].active == "inactive"
 }
 
 test "a stale log answer is dropped" {
-    let s = State { host: "pi" }
+    let s = State.new(["pi"])
     s.fetch_logs()
     s.show_logs(.Unit("foo.service"))
     s.on_logs(1, .Err("old"))
@@ -96,12 +96,12 @@ test "a stale log answer is dropped" {
 }
 
 test "a container run by a systemd unit goes through systemd" {
-    let s = State { host: "pi" }
-    s.on_inventory(.Ok(parse_inventory("@@units\ndocker-jf.service loaded active running x\n@@containers\n{\"Names\":\"jf\",\"State\":\"running\"}\n{\"Names\":\"web\",\"State\":\"running\"}\n")))
+    let s = State.new(["pi"])
+    s.on_inventory(0, .Ok(parse_inventory("@@units\ndocker-jf.service loaded active running x\n@@containers\n{\"Names\":\"jf\",\"State\":\"running\"}\n{\"Names\":\"web\",\"State\":\"running\"}\n")))
     s.container_action("jf", .Restart)
     s.container_action("web", .Remove)
     let cmds: Vec<str> = []
-    for j in s.outbox { if j is .Action { cmd, .. } { cmds.push(cmd.clone()) } }
+    for j in s.outbox { if j.job is .Action { cmd, .. } { cmds.push(cmd.clone()) } }
     assert cmds[0] == "sudo -n systemctl restart 'docker-jf.service'"
     assert cmds[1] == "docker rm -f 'web'"
 }

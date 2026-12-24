@@ -41,9 +41,10 @@ pub fn chart_pick(x: f32, left: f32, w: f32, n: u64) -> Option<u64> {
 fn chart(mut v: ui.View<Msg>, s: State, k: Look, at: u64, w: f32, h: f32, f: Scale, all: Vec<Series>) {
     let peak: f32 = 0.0
     let n: u64 = 0
+    let any = false
     for one in all {
         n = std.num.max<u64>(n, one.points.len())
-        for p in one.points { peak = std.num.max<f32>(peak, p) }
+        for p in one.points { any = any || !is_gap(p); peak = std.num.max<f32>(peak, p) }
     }
     let (lo, hi, step) = chart_axis(f, peak)
     let left: f32 = if f == .Rate { 58.0 } else { 42.0 }
@@ -60,26 +61,35 @@ fn chart(mut v: ui.View<Msg>, s: State, k: Look, at: u64, w: f32, h: f32, f: Sca
             let _ = v.paint_text(f.show(y_at), .{ at: ui.Rect.new(0.0, y - 7.0, left - 8.0, 14.0), color: ink(k.muted), font: mono })
             y_at += step
         }
-        v.canvas_static("lines", ui.Size { w, h }) { mut c =>
-            for one in all {
+        // One canvas per line; see `Range.points`.
+        for l in 0..all.len() {
+            v.canvas_static("line-$l", ui.Size { w, h }) { mut c =>
+                let one = all[l]
                 let m = one.points.len()
-                if m < 2 { continue }
                 let st = ui.canvas.StrokeStyle { width: 1.5, ink: ink(one.color) }
                 let prev = ui.canvas.Pt.new(0.0, 0.0)
                 for i in 0..m {
-                    let x = left + plot_w * i.to_f32() / (m - 1).to_f32()
+                    let x = left + plot_w * i.to_f32() / std.num.max<u64>(m - 1, 1).to_f32()
                     let t = clamp_f32((one.points[i] - lo) / (hi - lo), 0.0, 1.0)
                     let p = ui.canvas.Pt.new(x, top + plot_h * (1.0 - t))
-                    if i > 0 { c.line(prev, p, st) }
+                    let here = !is_gap(one.points[i])
+                    let before = i > 0 && !is_gap(one.points[i - 1])
+                    let after = i + 1 < m && !is_gap(one.points[i + 1])
+                    if here && before { c.line(prev, p, st) }
+                    // A point with no neighbour, as in the first hour of history, shows as a dash.
+                    if here && !before && !after && s.range != .Live { c.line(ui.canvas.Pt.new(x - 1.5, p.y), ui.canvas.Pt.new(x + 1.5, p.y), st) }
                     prev = p
                 }
             }
         }
+        if !any && s.range != .Live {
+            let _ = v.paint_text("No history yet", .{ at: ui.Rect.new(left, h * 0.5 - 7.0, plot_w, 14.0), color: ink(k.muted), font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center) })
+        }
         if s.hover is .Some((which, i)) && which == at && i < n && n > 1 {
             let x = left + plot_w * i.to_f32() / (n - 1).to_f32()
-            let ago = (n - 1 - i) * 3
-            let text = if ago == 0 { "now" } else { "${ago}s ago" }
-            for one in all { if i < one.points.len() { text = "$text  ${one.name} ${f.show(one.points[i])}" } }
+            let ago = (n - 1 - i) * s.range.step().to_u64()
+            let text = if ago == 0 { "now" } else if s.range == .Live { "${ago}s ago" } else { "${fmt_uptime(ago.to_f64())} ago" }
+            for one in all { if i < one.points.len() && is_gap(one.points[i]) { text = "$text  ${one.name} —" } else if i < one.points.len() { text = "$text  ${one.name} ${f.show(one.points[i])}" } }
             let tip_w = std.num.min<f32>(text.str_width().to_f32() * 6.4 + 16.0, w)
             let tip_x = clamp_f32(x - tip_w * 0.5, 0.0, w - tip_w)
             let layer = v.style(ui.Style { overlay: true, blocks_input: false })

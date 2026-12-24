@@ -1,0 +1,129 @@
+/// A week of one-minute averages per server, for the longer charts. Pure: `src/io/store.blood`
+/// keeps it on disk, one line per minute.
+namespace homelab
+
+/// Stands for "no data" in a chart's points.
+pub const GAP: f32 = -1000000.0
+pub const WEEK_S: i64 = 604800
+
+pub fn is_gap(x: f32) -> bool { x <= GAP }
+
+/// What each chart draws, in the order of `Minute.values` and of the charts' ids.
+pub const CPU: u64 = 0
+pub const MEM: u64 = 1
+pub const TEMP: u64 = 2
+pub const RX: u64 = 3
+pub const TX: u64 = 4
+
+@derive(Copy)
+pub struct Minute {
+    /// Unix time at which the minute starts.
+    at: i64
+    values: [f32; 5]
+}
+
+pub struct History {
+    /// Oldest first.
+    minutes: Vec<Minute> = []
+    /// The minute being averaged.
+    now: i64 = 0
+    sums: [f64; 5] = [0.0; 5]
+    counts: [u64; 5] = [0; 5]
+}
+
+@derive(Copy, Eq)
+pub enum Range { Live, Day, Week }
+
+pub const RANGES: [Range; 3] = [.Live, .Day, .Week]
+
+/// Seconds between two points of a chart.
+pub fn Range.step(r: Range) -> i64 {
+    match r {
+        .Live => 3
+        .Day => 600
+        .Week => 3600
+    }
+}
+
+/// At most 256: a canvas draws no more strokes than that, and drops the rest without a word.
+fn Range.points(r: Range) -> i64 {
+    match r {
+        .Live => HISTORY.to_i64()
+        .Day => 144
+        .Week => 168
+    }
+}
+
+/// Adds readings taken at Unix time `wall`. Returns the finished minute when a new one begins.
+pub fn History.add(mut h: History, wall: i64, readings: [Option<f32>; 5]) -> Option<Minute> {
+    let minute = wall / 60 * 60
+    let done: Option<Minute> = .None
+    if minute != h.now {
+        // A clock set back must not put a minute out of order.
+        let after = h.minutes.is_empty() || h.now > h.minutes[h.minutes.len() - 1].at
+        if h.now > 0 && after {
+            let m = Minute { at: h.now, values: [GAP; 5] }
+            for i in 0..5 { if h.counts[i] > 0 { m.values[i] = (h.sums[i] / h.counts[i].to_f64()).to_f32() } }
+            h.minutes.push(m)
+            // Trimmed a day at a time, not on every push.
+            let most = (WEEK_S / 60).to_u64()
+            if h.minutes.len() > most + 1440 { h.minutes = h.minutes.slice(h.minutes.len() - most, h.minutes.len()) }
+            done = .Some(m)
+        }
+        h.now = minute
+        h.sums = [0.0; 5]
+        h.counts = [0; 5]
+    }
+    for i in 0..5 {
+        if readings[i] is .Some(x) {
+            h.sums[i] += x.to_f64()
+            h.counts[i] += 1
+        }
+    }
+    done
+}
+
+/// Averages of one value over `r`, up to `wall`; `GAP` where nothing was recorded.
+pub fn History.series(h: History, which: u64, r: Range, wall: i64) -> Vec<f32> {
+    let n = r.points()
+    let first = wall / r.step() - n + 1
+    let sums: Vec<f64> = []
+    let counts: Vec<u64> = []
+    for _ in 0..n {
+        sums.push(0.0)
+        counts.push(0)
+    }
+    for m in h.minutes {
+        let at = m.at / r.step() - first
+        if at < 0 || at >= n || is_gap(m.values[which]) { continue }
+        sums[at.to_u64()] += m.values[which].to_f64()
+        counts[at.to_u64()] += 1
+    }
+    let out: Vec<f32> = []
+    for i in 0..sums.len() { out.push(if counts[i] == 0 { GAP } else { (sums[i] / counts[i].to_f64()).to_f32() }) }
+    out
+}
+
+/// `1797272100 12.3 45.6 49.1 1234.0 -`
+pub fn Minute.line(m: Minute) -> str {
+    let out = "${m.at}"
+    for i in 0..5 { out = "$out ${if is_gap(m.values[i]) { "-" } else { fixed(m.values[i], 1) }}" }
+    "$out\n"
+}
+
+/// The saved minutes of the week before `wall`. Lines that make no sense are skipped.
+pub fn parse_history(text: str, wall: i64) -> Vec<Minute> {
+    let out: Vec<Minute> = []
+    let last = wall - WEEK_S
+    for l in text.lines() {
+        let w = words(l)
+        if w.len() != 6 { continue }
+        let at = parse_i64_opt(w[0]) ?? 0
+        if at <= last || at > wall { continue }
+        let m = Minute { at, values: [GAP; 5] }
+        for i in 0..5 { m.values[i] = f64_or(w[i + 1], GAP.to_f64()).to_f32() }
+        out.push(m)
+        last = at
+    }
+    out
+}

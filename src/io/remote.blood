@@ -36,6 +36,9 @@ enum Task {
     Services
     Action { key: str, label: str }
     Logs { seq: u64, src: LogSource }
+    /// The server's open ports, then which of them hold a web page.
+    Ports
+    Probe { ports: Vec<OpenPort> }
     /// Report a failure under this title; ignore success.
     Report { title: str }
     Ignore
@@ -56,7 +59,10 @@ struct Child {
     timeout_s: u64
 }
 
+/// The requests of one server.
 pub struct Backend {
+    /// `Server.id`.
+    id: u64
     host: str
     waiting: Vec<Request> = []
     running: Vec<Child> = []
@@ -66,6 +72,8 @@ pub struct Backend {
     /// Finished with, but the window loop may still watch them; see `Backend.close_done`.
     done_fds: Vec<i32> = []
     last_pump: u64 = 0
+    /// The server left the list; only its descriptors remain to be closed.
+    retired: bool = false
 }
 
 const SSH_OPTIONS: [str; 14] = [
@@ -92,8 +100,8 @@ fn script_argv(host: str, script: str) -> Vec<str> { ssh_argv(host, "sh -c ${sh_
 
 fn no_quotes(s: str) -> str { s.replace("\"", "").replace("\\", "") }
 
-fn notify_argv(title: str, body: str) -> Vec<str> {
-    ["osascript", "-e", "display notification \"${no_quotes(body)}\" with title \"Homelab\" subtitle \"${no_quotes(title)}\""]
+fn notify_argv(from: str, title: str, body: str) -> Vec<str> {
+    ["osascript", "-e", "display notification \"${no_quotes(body)}\" with title \"Homelab · ${no_quotes(from)}\" subtitle \"${no_quotes(title)}\""]
 }
 
 /// Kitty when it is installed, else Terminal.app.
@@ -120,7 +128,8 @@ pub fn Backend.submit(mut b: Backend, move job: Job, kitty: bool) {
             }
             b.waiting.push(Request { lane: .Read, task: .Logs { seq, src: move src }, argv: move argv, timeout_s: 20 })
         }
-        .Notify { title, body } => b.waiting.push(Request { lane: .Loose, task: .Ignore, argv: notify_argv(title, body), timeout_s: 10 })
+        .Notify { from, title, body } => b.waiting.push(Request { lane: .Loose, task: .Ignore, argv: notify_argv(from, title, body), timeout_s: 10 })
+        .Open { url } => b.waiting.push(Request { lane: .Loose, task: .Report { title: "Couldn't open the page" }, argv: ["open", url], timeout_s: 10 })
         .ExternalTerminal => {
             let argv = terminal_argv(b.host, kitty)
             b.waiting.push(Request { lane: .Loose, task: .Report { title: "Couldn't open a terminal" }, argv: move argv, timeout_s: 20 })
@@ -154,11 +163,16 @@ pub fn Backend.close_done(mut b: Backend) needs { HlSys } {
 /// Starts what is due, reads what arrived, and applies finished answers to the state.
 /// Returns whether the state changed.
 pub fn Backend.pump(mut b: Backend, mut s: State) -> bool needs { HlSys } {
+    let .Some(at) = s.index_of(b.id) else { return false }
     if s.now >= b.next_poll && !b.lane_busy(.Poll) {
-        let argv = script_argv(b.host, METRICS_SCRIPT)
+        let argv = script_argv(b.host, if s.wants_procs(at) { "$METRICS_SCRIPT$PROCS_SCRIPT" } else { METRICS_SCRIPT })
         b.waiting.push(Request { lane: .Poll, task: .Sample, argv: move argv, timeout_s: 12 })
         // Set for real when this poll ends.
         b.next_poll = std.u64.MAX
+    }
+    if s.servers[at].links_due is .Some(due) && s.now >= due && s.servers[at].is_online() {
+        s.servers[at].links_due = .None
+        b.waiting.push(Request { lane: .Loose, task: .Ports, argv: script_argv(b.host, PORTS_SCRIPT), timeout_s: 20 })
     }
     // An open menu or a sleeping Mac pauses this loop; that time doesn't count against a request.
     let gap = monus(s.now, b.last_pump)
@@ -260,6 +274,7 @@ fn Backend.launch(mut b: Backend, mut s: State) -> bool needs { HlSys } {
 }
 
 fn Backend.finish(mut b: Backend, mut s: State, move task: Task, move res: Result<str, str>) {
+    let .Some(at) = s.index_of(b.id) else { return }
     match move task {
         .Sample => {
             let parsed: Result<Sample, str> = match move res {
@@ -267,7 +282,7 @@ fn Backend.finish(mut b: Backend, mut s: State, move task: Task, move res: Resul
                 .Err(e) => .Err(move e)
             }
             let ok = parsed.is_ok()
-            s.on_sample(move parsed, s.now)
+            s.on_sample(at, move parsed, s.now)
             if ok && (b.want_inventory || b.polls % INVENTORY_EVERY == 0) {
                 b.want_inventory = false
                 b.waiting.push(Request { lane: .Poll, task: .Services, argv: script_argv(b.host, SERVICES_SCRIPT), timeout_s: 20 })
@@ -277,7 +292,7 @@ fn Backend.finish(mut b: Backend, mut s: State, move task: Task, move res: Resul
             b.polls += 1
         }
         .Services => {
-            s.on_inventory(match move res {
+            s.on_inventory(at, match move res {
                 .Ok(out) => .Ok(parse_inventory(out))
                 .Err(e) => .Err(move e)
             })
@@ -287,7 +302,7 @@ fn Backend.finish(mut b: Backend, mut s: State, move task: Task, move res: Resul
         .Action { key, label } => {
             b.next_poll = 0
             b.want_inventory = true
-            s.on_action_done(key, label, move res)
+            s.on_action_done(at, key, label, move res)
         }
         .Logs { seq, src } => {
             s.on_logs(seq, match move res {
@@ -295,18 +310,34 @@ fn Backend.finish(mut b: Backend, mut s: State, move task: Task, move res: Resul
                 .Err(e) => .Err(move e)
             })
         }
+        // Without an answer the links stay as they were.
+        .Ports => if move res is .Ok(out) {
+            let ports = open_ports(out, s.servers[at].inventory)
+            if ports.is_empty() {
+                s.servers[at].links = Map.new()
+                return
+            }
+            let list = ""
+            for p in ports { list = "$list ${p.port}" }
+            b.waiting.push(Request { lane: .Loose, task: .Probe { ports: move ports }, argv: ["sh", "-c", PROBE_SCRIPT, "sh", b.host.clone(), list.trim()], timeout_s: 60 })
+        }
+        .Probe { ports } => if move res is .Ok(out) { s.servers[at].links = web_links(out, ports) }
         .Report { title } => if move res is .Err(e) { s.toast(false, title, e) }
         .Ignore => {}
     }
 }
 
-/// Ends every child still running, so quitting leaves none behind.
-pub fn Backend.stop(mut b: Backend) needs { HlSys } {
-    for c in b.running {
-        HlSys.kill(c.pid)
-        if c.out_fd >= 0 { HlSys.close(c.out_fd) }
-        if c.err_fd >= 0 { HlSys.close(c.err_fd) }
-    }
+/// Ends every child still running. Their descriptors close with `Backend.close_done`.
+pub fn Backend.retire(mut b: Backend) needs { HlSys } {
+    for fd in b.fds() { b.done_fds.push(fd) }
+    for c in b.running { HlSys.kill(c.pid) }
     b.running.clear()
+    b.waiting.clear()
+    b.retired = true
+}
+
+/// Leaves nothing behind when the app quits.
+pub fn Backend.stop(mut b: Backend) needs { HlSys } {
+    b.retire()
     b.close_done()
 }

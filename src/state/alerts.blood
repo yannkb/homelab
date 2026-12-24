@@ -1,13 +1,6 @@
 /// Alert rules: pure functions from the latest data to the alerts that should be active.
 namespace homelab
 
-pub const TEMP_WARN: f32 = 70.0
-pub const TEMP_CRIT: f32 = 80.0
-pub const DISK_WARN: f32 = 90.0
-pub const DISK_CRIT: f32 = 95.0
-pub const MEM_WARN: f32 = 90.0
-/// 5-minute load above this many times the core count.
-pub const LOAD_FACTOR: f32 = 1.5
 /// Polls that must fail in a row before the server counts as unreachable.
 pub const OFFLINE_AFTER: u64 = 2
 
@@ -22,9 +15,14 @@ pub struct Alert {
     detail: str
 }
 
-pub fn load_limit(s: Sample) -> f32 { std.num.max<u64>(s.nproc, 1).to_f32() * LOAD_FACTOR }
+pub fn load_limit(s: Sample, l: Limits) -> f32 { std.num.max<u64>(s.nproc, 1).to_f32() * l.load }
 
-pub fn evaluate(sample: Option<Sample>, mem_pct: Option<f32>, inv: Option<Inventory>, failures: u64) -> Vec<Alert> {
+fn has_alert(xs: Vec<Alert>, id: str) -> bool {
+    for a in xs { if a.id == id { return true } }
+    false
+}
+
+pub fn evaluate(sample: Option<Sample>, mem_pct: Option<f32>, inv: Option<Inventory>, failures: u64, l: Limits) -> Vec<Alert> {
     if failures >= OFFLINE_AFTER {
         return [Alert { id: "offline", severity: .Critical, title: "Server unreachable", detail: "SSH polls are failing. Check power and network." }]
     }
@@ -33,39 +31,37 @@ pub fn evaluate(sample: Option<Sample>, mem_pct: Option<f32>, inv: Option<Invent
     let .Some(s) = sample else { return warn }
 
     if s.temp_c is .Some(t) {
-        if t >= TEMP_CRIT {
+        if t >= l.temp_crit {
             crit.push(Alert { id: "temp", severity: .Critical, title: "CPU at ${fixed(t, 0)} °C", detail: "Most boards throttle around 80 °C. Check cooling." })
-        } else if t >= TEMP_WARN {
-            warn.push(Alert { id: "temp", severity: .Warning, title: "CPU at ${fixed(t, 0)} °C", detail: "Above ${fixed(TEMP_WARN, 0)} °C." })
+        } else if t >= l.temp_warn {
+            warn.push(Alert { id: "temp", severity: .Warning, title: "CPU at ${fixed(t, 0)} °C", detail: "Above ${fixed(l.temp_warn, 0)} °C." })
         }
     }
     for d in s.disks {
         let pct = d.pct()
-        if pct < DISK_WARN { continue }
+        if pct < l.disk_warn { continue }
         let title = "${d.mount} is ${fixed(pct, 0)}% full"
         let detail = "${fmt_bytes(monus(d.size, d.used).to_f64())} free"
-        if pct >= DISK_CRIT {
+        if pct >= l.disk_crit {
             crit.push(Alert { id: "disk:${d.mount}", severity: .Critical, title, detail })
         } else {
             warn.push(Alert { id: "disk:${d.mount}", severity: .Warning, title, detail })
         }
     }
-    if mem_pct is .Some(m) && m >= MEM_WARN {
+    if mem_pct is .Some(m) && m >= l.mem_warn {
         warn.push(Alert { id: "mem", severity: .Warning, title: "Memory at ${fixed(m, 0)}%", detail: "Little memory left for new work." })
     }
-    if s.load[1] > load_limit(s) {
+    if s.load[1] > load_limit(s, l) {
         warn.push(Alert {
             id: "load"
             severity: .Warning
             title: "High load: ${fixed(s.load[1], 1)}"
-            detail: "5-minute load above ${fixed(load_limit(s), 1)} on ${s.nproc} cores."
+            detail: "5-minute load above ${fixed(load_limit(s, l), 1)} on ${s.nproc} cores."
         })
     }
-    if s.failed_units.len() > 0 {
-        let names: Vec<str> = []
-        for u in s.failed_units { names.push(strip_suffix(u, ".service")) }
-        let plural = if names.len() == 1 { "" } else { "s" }
-        warn.push(Alert { id: "failed", severity: .Warning, title: "${names.len()} failed service$plural", detail: std.text.join(names, ", ") })
+    // One alert per unit, so that snoozing one doesn't hide the next failure.
+    for u in s.failed_units {
+        warn.push(Alert { id: "failed:$u", severity: .Warning, title: "${strip_suffix(u, ".service")} failed", detail: "Its log on the Logs page says why." })
     }
     if s.undervolt is .Some(u) && u {
         crit.push(Alert { id: "volt", severity: .Critical, title: "Under-voltage", detail: "The power supply can't keep up. Use the official 5.1 V / 3 A supply." })

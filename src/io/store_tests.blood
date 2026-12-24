@@ -1,0 +1,43 @@
+/// The app's files, in a temporary folder.
+namespace homelab
+
+test "settings and history survive a restart, and a damaged file is set aside" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.FsSys, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("homelab")?
+        let dir = "${tmp.path()}/deep/Homelab"
+        let (first, quiet) = load_settings(dir, true)
+        assert first.servers.is_empty() && quiet.is_none()
+
+        let s = State.new(["pi", "me@10.0.0.2"])
+        s.nudge(.Memory, false)
+        s.snoozes.push(Snooze { host: "pi", id: "temp", title: "CPU at 72 °C", critical: false, until: 5 })
+        assert save_settings(dir, s.settings())
+        let (back, _) = load_settings(dir, true)
+        assert back.servers.len() == 2 && back.servers[1] == "me@10.0.0.2"
+        assert back.limits.mem_warn == 85.0 && back.snoozes[0].title == "CPU at 72 °C"
+
+        // A run with HOMELAB_HOST must not replace the saved list.
+        let other = State.new(["x"])
+        other.kept_servers = .Some(back.servers.clone())
+        assert other.settings().servers.len() == 2
+
+        let now: i64 = 2000000
+        for at in [60i64, now - 120, now - 60] { assert append_history(dir, Record { host: "me@10.0.0.2", minute: Minute { at, values: [1.5; 5] } }) }
+        let h = load_history(dir, "me@10.0.0.2", now, true)
+        assert h.minutes.len() == 2
+        // The old line left the file too.
+        assert ((try std.sys.Fs.read_text(history_path(dir, "me@10.0.0.2"))).ok() ?? "").lines().len() == 2
+        assert !history_path(dir, "../x/y").contains("/x")
+        assert history_path(dir, "nas").ends_with("history-nas.txt")
+        for (a, b) in [("nas", "NAS"), ("a:b", "a_b"), ("a@b", "a/b")] { assert history_path(dir, a).lower() != history_path(dir, b).lower() }
+
+        let _ = try std.sys.write_text("$dir/settings.json", "[oops")
+        // A still reports the problem but leaves the file alone.
+        assert load_settings(dir, false).1.is_some()
+        assert (try std.sys.Fs.exists("$dir/settings.json")).ok() ?? false
+        let (fresh, why) = load_settings(dir, true)
+        assert fresh.servers.is_empty() && why.is_some()
+        assert ((try std.sys.Fs.read_text("$dir/settings.json.bad")).ok() ?? "") == "[oops"
+        std.r#test.TempDir.close(move tmp)?
+    }
+}

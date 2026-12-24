@@ -137,7 +137,7 @@ fn log_menu(mut v: ui.View<Msg>, s: State, k: Look) {
 fn terminal_page(mut v: ui.View<Msg>, s: State, k: Look) {
     v.col("terminal", fill_box(10.0)) { mut v =>
         v.row("bar", mid(10.0)) { mut v =>
-            fill_line(mut v, "info", "ssh ${s.host} · ${s.term_cols}×${s.term_rows} · ⌘V pastes", 12.0, ui.FACE_REGULAR, k.muted)
+            fill_line(mut v, "info", "ssh ${s.here().host} · ${s.term_cols}×${s.term_rows} · ⌘V pastes", 12.0, ui.FACE_REGULAR, k.muted)
             button(mut v, "reconnect", k, .Ghost, "", "Reconnect", true, .Reconnect)
             button(mut v, "external", k, .Ghost, "", if s.kitty { "Open in kitty" } else { "Open in Terminal" }, true, .ExternalTerminal)
         }
@@ -145,14 +145,14 @@ fn terminal_page(mut v: ui.View<Msg>, s: State, k: Look) {
             bg: .Some(ink(TERM_BG)), border_w: 1.0, border: .Some(ink(if s.term_focused { k.blue } else { k.border })), radius: 8.0, clip_children: true
         })
         v.stack("screen", ui.Box { style: st, w: .Fill, h: .Fill }) { mut v =>
-            v.describe(0, "Terminal, ssh ${s.host}")
+            v.describe(0, "Terminal, ssh ${s.here().host}")
             let note = ""
-            if s.term is .Some(t) {
+            if s.here().term is .Some(t) {
                 paint_screen(mut v, s, t)
                 let back = t.viewport_offset()
-                if back > 0 { note = "Scrolled back $back lines · type to return" } else if !s.term_alive { note = "Session ended · press Return to reconnect" }
+                if back > 0 { note = "Scrolled back $back lines · type to return" } else if !s.here().term_alive { note = "Session ended · press Return to reconnect" }
             } else {
-                note = s.term_error ?? "Connecting…"
+                note = s.here().term_error ?? "Connecting…"
             }
             if !note.is_empty() {
                 v.col("note", ui.Box { pad: ui.Insets { top: 10.0 }, align: .Center }) { mut v =>
@@ -184,7 +184,7 @@ fn terminal_page(mut v: ui.View<Msg>, s: State, k: Look) {
 
 /// Where macOS shows input help: the terminal's cursor, in window points.
 fn State.term_ime(s: State) -> ui.ImeCursor {
-    let c = if s.term is .Some(t) { t.cursor() } else { return ui.ImeCursor.inactive() }
+    let c = if s.here().term is .Some(t) { t.cursor() } else { return ui.ImeCursor.inactive() }
     let x = s.win_w - s.term_cols.to_f32() * s.cell_w - PAD + c.col.to_f32() * s.cell_w
     let y = s.win_h - s.term_rows.to_f32() * TERM_LINE - PAD + c.row.to_f32() * TERM_LINE
     ui.ImeCursor.at(ui.Rect.new(x, y, s.cell_w, TERM_LINE), 0, 0)
@@ -218,7 +218,7 @@ fn paint_screen(mut v: ui.View<Msg>, s: State, t: vt.Terminal) {
         }
     }
     let c = t.cursor()
-    if s.term_focused && s.term_alive && c.visible && t.viewport_offset() == 0 {
+    if s.term_focused && s.here().term_alive && c.visible && t.viewport_offset() == 0 {
         let at = ui.Rect.new(TERM_PAD + c.col.to_f32() * cw, TERM_PAD + c.row.to_f32() * TERM_LINE, cw, TERM_LINE)
         let _ = v.paint_rect(.{ at, fill: ui.Color.from_rgb(TERM_FG, 0.55), radius: 1.0 })
     }
@@ -239,6 +239,13 @@ fn dialogs(mut v: ui.View<Msg>, s: State, k: Look) {
                 }
             }
         }
+        .Servers => {
+            dialog(mut v, k, 460.0, "Servers", "Each one must answer to `ssh <host>` without asking for a password.") { mut v =>
+                servers_list(mut v, s, k)
+                if s.form_error is .Some(e) { callout(mut v, "error", k, .Bad, "Can't add this server", e) }
+                actions(mut v, k) { mut v => button(mut v, "add", k, .Contrast, "", "Add", !s.new_host.trim().is_empty(), .AddServer) }
+            }
+        }
         .RemoveContainer(name) => {
             dialog(mut v, k, 420.0, "Remove $name?", "Stops the container and deletes it. Named volumes and the image stay on the server.") { mut v =>
                 actions(mut v, k) { mut v => button(mut v, "remove", k, .Danger, "", "Remove", true, .ContainerDo { name: name.clone(), verb: .Remove }) }
@@ -257,6 +264,20 @@ fn dialogs(mut v: ui.View<Msg>, s: State, k: Look) {
             }
         }
     }
+}
+
+fn servers_list(mut v: ui.View<Msg>, s: State, k: Look) {
+    for one in s.servers {
+        v.row("host-${one.id}", mid(8.0)) { mut v =>
+            dot(mut v, "dot", k, one.tone())
+            line(mut v, "host", one.host, 13.0, ui.FACE_MEDIUM, k.text)
+            fill_line(mut v, "status", one.status_text(), 12.0, ui.FACE_REGULAR, k.muted)
+            let many = s.servers.len() > 1
+            icon_button(mut v, "remove", k, "trash", if many { "Take ${one.host} off the list" } else { "The last server stays" }, many, .RemoveServer(one.id))
+        }
+    }
+    input(mut v, "new-host", k, "Host from ~/.ssh/config, or user@address", s.new_host, 10.0) { move text => .NewHost(move text) }
+    v.on_key(.Enter, ui.Mods {}, .AddServer)
 }
 
 fn form_row(mut v: ui.View<Msg>, k: Look, at: u64, label: str, hint: str, value: str, field: FormField) {
