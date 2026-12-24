@@ -2,7 +2,7 @@ namespace homelab
 
 const SAMPLE: str = "host=raspberrypi
 model=Raspberry Pi 4 Model B Rev 1.4
-os=NixOS 26.05 (Yarara)
+os=Debian GNU/Linux 13 (trixie)
 kernel=6.18.67
 uptime=3389940.12
 load=6.55 5.48 2.68
@@ -105,11 +105,11 @@ test "parses inventory" {
     assert inv.units[1].is_failed()
     assert inv.units[3].enabled
     assert inv.containers.len() == 2
-    assert (inv.containers[0].nix_unit ?? "") == "docker-jellyfin.service"
+    assert (inv.containers[0].unit ?? "") == "docker-jellyfin.service"
     assert inv.containers[0].ports == "8096→8096/tcp"
     assert inv.containers[0].cpu == "0.01%"
     assert inv.containers[0].mem == "292.2MiB"
-    assert inv.containers[1].nix_unit.is_none()
+    assert inv.containers[1].unit.is_none()
     assert !inv.containers[1].is_running()
     // Containers imply Docker.
     assert inv.docker
@@ -168,48 +168,6 @@ test "new container command" {
     assert NewContainer { name: "a", image: "" }.command().is_err()
 }
 
-test "parses NixOS state" {
-    let out = "version=26.11.20261208.4d32be5 (Zokor)
-generation=6
-reboot=0
-flake=git+ssh://git@github.com/someone/pi-nixos?ref=main#raspberrypi
-ActiveState=inactive
-Result=success
-ExecMainStartTimestamp=@1797272131
-ExecMainExitTimestamp=@1797272140
-NextElapseUSecRealtime=@1797735536
-@@generations
-system-5-link 1797272773
-system-6-link 1797275151
-system-1-link 1793885130
-@@log
-building the system configuration...
-\x1b[1mDone.\x1b[0m The new configuration is /nix/store/x
-"
-    let .Ok(n) = parse_nixos(out) else { fail std.NotFound {} }
-    assert n.generation == 6
-    assert !n.reboot_needed
-    assert n.flake.ends_with("#raspberrypi")
-    assert !n.running()
-    assert !n.failed()
-    assert n.started == .Some(1797272131)
-    assert n.next_run == .Some(1797735536)
-    assert n.generations.len() == 3
-    assert n.generations[0].n == 6 && n.generations[1].n == 5 && n.generations[2].n == 1
-    assert n.log.len() == 2
-    assert n.log[1].starts_with("Done.")
-}
-
-test "NixOS running and failed states" {
-    let .Ok(run) = parse_nixos("version=x\nActiveState=activating\nResult=success\nExecMainExitTimestamp=@0") else { fail std.NotFound {} }
-    assert run.running()
-    assert !run.failed()
-    assert run.finished.is_none()
-    let .Ok(bad) = parse_nixos("version=x\nActiveState=failed\nResult=exit-code") else { fail std.NotFound {} }
-    assert bad.failed()
-    assert parse_nixos("").is_err()
-}
-
 test "quoting" {
     assert sh_quote("it's") == r"'it'\''s'"
     assert safe_name("-rf").is_err()
@@ -221,8 +179,6 @@ test "formatting" {
     assert fmt_uptime(3389940.0) == "39d 5h"
     assert fmt_uptime(4000.0) == "1h 6m"
     assert fmt_ago(125) == "2m ago"
-    assert fmt_when(1000, 875) == "in 2m"
-    assert fmt_when(875, 1000) == "2m ago"
 }
 
 // ---------------------------------------------------------------- alerts

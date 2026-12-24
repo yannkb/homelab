@@ -69,7 +69,7 @@ test "row buttons act on their own row" {
     let g = rig("services")
     g.click(row_tool("unit-list", "unit-sshd.service", "restart"))
     assert g.s.outbox.len() == 1 && g.s.busy.contains("unit:sshd.service")
-    // Declared in NixOS: the remove button is inert.
+    // Run by a systemd unit: the remove button is inert.
     g.click(row_tool("ctr-list", "ctr-jellyfin", "remove"))
     assert g.s.modal.is_none()
     g.click(row_tool("ctr-list", "ctr-uptime-kuma", "remove"))

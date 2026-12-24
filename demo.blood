@@ -1,7 +1,7 @@
 /// Sample data for headless scenes (`--scene NAME`), so the UI can be checked without a server.
 namespace homelab
 
-pub const SCENES: [str; 9] = ["overview", "services", "logs", "alerts", "power", "add", "offline", "nixos", "terminal"]
+pub const SCENES: [str; 8] = ["overview", "services", "logs", "alerts", "power", "add", "offline", "terminal"]
 
 fn wobble(i: u64, amp: f64, speed: f64) -> f64 { std.f64.sin(i.to_f64() * speed) * amp }
 
@@ -12,7 +12,7 @@ fn demo_sample(i: u64) -> Result<Sample, str> {
     let rx = i * (900000 + (wobble(i, 600000.0, 0.4) + 600000.0).to_u64())
     parse_sample("host=raspberrypi
 model=Raspberry Pi 4 Model B Rev 1.4
-os=NixOS 26.05 (Yarara)
+os=Debian GNU/Linux 13 (trixie)
 kernel=6.18.67
 uptime=${3389940 + i * 3}
 load=1.42 1.10 0.96
@@ -56,27 +56,6 @@ const DEMO_LOGS: str = r#"{"__REALTIME_TIMESTAMP":"1796515771000000","MESSAGE":"
 {"__REALTIME_TIMESTAMP":"1796515806000000","MESSAGE":"magicsock: derp-4 connected; connGen=1","PRIORITY":"6","SYSLOG_IDENTIFIER":"tailscaled"}
 {"__REALTIME_TIMESTAMP":"1796515813000000","MESSAGE":"usb 2-1: reset SuperSpeed USB device number 2 using xhci_hcd. A longer line, so that wrapping under the message column shows in the still as well as in the app.","PRIORITY":"4","SYSLOG_IDENTIFIER":"kernel"}"#
 
-const DEMO_NIXOS: str = "version=26.11.20261208.4d32be5 (Zokor)
-generation=6
-reboot=1
-flake=git+ssh://git@github.com/someone/pi-nixos?ref=main#raspberrypi
-ActiveState=inactive
-Result=success
-ExecMainStartTimestamp=@1797272131
-ExecMainExitTimestamp=@1797272140
-NextElapseUSecRealtime=@1797735536
-@@generations
-system-5-link 1797272773
-system-6-link 1797275151
-system-1-link 1793885130
-@@log
-building the system configuration...
-warning: Git tree is dirty
-activating the configuration...
-setting up /etc...
-Done. The new configuration is /nix/store/x-nixos-system-raspberrypi
-"
-
 const DEMO_TERM: str = "\x1b[1;32mpi@raspberrypi\x1b[0m:\x1b[1;34m~\x1b[0m$$ systemctl --failed\r
   UNIT                       LOAD   ACTIVE SUB    DESCRIPTION\r
 \x1b[31m●\x1b[0m usb-mount-watchdog.service loaded \x1b[1;31mfailed failed\x1b[0m USB mount watchdog\r
@@ -104,11 +83,6 @@ pub fn load_scene(mut s: State, name: str) -> bool {
     if name == "logs" {
         s.page = .Logs
         s.log_lines = parse_logs(.System, DEMO_LOGS, s.tz_offset)
-    }
-    if name == "nixos" {
-        s.page = .NixOS
-        s.nix = parse_nixos(DEMO_NIXOS).ok()
-        s.wall = 1797300000
     }
     if name == "terminal" {
         s.page = .Terminal

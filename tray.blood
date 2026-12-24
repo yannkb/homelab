@@ -22,7 +22,7 @@ pub fn State.tray_menu(s: State) -> str {
     for i in 0..std.num.min<u64>(s.alerts.len(), 4) {
         out = "$out\nalerts\t${if s.alerts[i].severity == .Critical { "●" } else { "○" }} ${one_line(s.alerts[i].title)}"
     }
-    "$out\n\nopen\tOpen Homelab\nterminal\tTerminal\nnixos\tNixOS\nrefresh\tRefresh\n\nlogin\tOpen at Login\nquit\tQuit Homelab"
+    "$out\n\nopen\tOpen Homelab\nterminal\tTerminal\nrefresh\tRefresh\n\nlogin\tOpen at Login\nquit\tQuit Homelab"
 }
 
 /// Names come from the server; a tab or line break in one must not add menu items.
@@ -36,7 +36,6 @@ pub fn State.on_event(mut s: State, event: str) {
         "refresh" => s.refresh()
         "alerts" => s.show_page(.Alerts)
         "terminal" => s.show_page(.Terminal)
-        "nixos" => s.show_page(.NixOS)
         "theme" => s.want_theme = true
         "login:on" => s.toast(true, "Opens at login", "")
         "login:off" => s.toast(true, "Won't open at login", "")

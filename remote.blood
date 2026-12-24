@@ -36,7 +36,6 @@ enum Task {
     Services
     Action { key: str, label: str }
     Logs { seq: u64, src: LogSource }
-    Nix { seq: u64 }
     /// Report a failure under this title; ignore success.
     Report { title: str }
     Ignore
@@ -120,10 +119,6 @@ pub fn Backend.submit(mut b: Backend, move job: Job, kitty: bool) {
                 .Err(e) => ["sh", "-c", "echo ${sh_quote(e)} >&2; exit 1"]
             }
             b.waiting.push(Request { lane: .Read, task: .Logs { seq, src: move src }, argv: move argv, timeout_s: 20 })
-        }
-        .Nix { seq } => {
-            let argv = script_argv(b.host, NIXOS_SCRIPT)
-            b.waiting.push(Request { lane: .Read, task: .Nix { seq }, argv: move argv, timeout_s: 20 })
         }
         .Notify { title, body } => b.waiting.push(Request { lane: .Loose, task: .Ignore, argv: notify_argv(title, body), timeout_s: 10 })
         .ExternalTerminal => {
@@ -297,12 +292,6 @@ fn Backend.finish(mut b: Backend, mut s: State, move task: Task, move res: Resul
         .Logs { seq, src } => {
             s.on_logs(seq, match move res {
                 .Ok(out) => .Ok(parse_logs(src, out, s.tz_offset))
-                .Err(e) => .Err(move e)
-            })
-        }
-        .Nix { seq } => {
-            s.on_nix(seq, match move res {
-                .Ok(out) => parse_nixos(out)
                 .Err(e) => .Err(move e)
             })
         }

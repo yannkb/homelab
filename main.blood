@@ -45,11 +45,10 @@ fn snap(path: str, scene: str, light: bool) -> u8 needs { ui.WindowHost, std.sys
     if ok { 0 } else { 1 }
 }
 
-/// Whether the logs or the NixOS output, whichever page shows, is at its newest line; with `jump`,
-/// goes there first.
+/// Whether the logs are at their newest line; with `jump`, goes there first.
 fn at_tail(mut r: ui.app.Runner<ui.app.Main, Msg>, s: State, jump: bool) -> bool {
     let .Some(ix) = r.find_slot(WINDOW) else { return true }
-    let id = if s.page == .NixOS { nix_scroll_id() } else { log_scroll_id() }
+    let id = log_scroll_id()
     let there = true
     let leased = r.take_slot(ix)
     if move leased is .Some(lease) {
@@ -84,7 +83,6 @@ fn run(host: str, home: str, kitty: bool, still: str, page: Page) -> u8 needs { 
     while r.next(mut s, |s, mut sh| declare(s, mut sh), |_, s, mut v| draw(s, mut v), |mut s, move m, mut c| update(mut s, move m, mut c)) {
         backend.close_done()
         s.now = std.sys.Clock.now()
-        s.wall = std.sys.Clock.wall().ns / 1000000000
         let changed = false
         if events < 0 {
             // The app object exists once the first window does.

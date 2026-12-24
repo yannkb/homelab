@@ -1,4 +1,4 @@
-/// The Overview, Services, Alerts and NixOS pages.
+/// The Overview, Services and Alerts pages.
 namespace homelab
 
 // ---------------------------------------------------------------- overview
@@ -290,8 +290,8 @@ fn container_row(mut v: ui.View<Msg>, s: State, k: Look, c: Container) {
     let sub = "${c.image}  ·  ${c.status}"
     if !c.ports.is_empty() { sub = "$sub  ·  ${c.ports}" }
     if !c.cpu.is_empty() { sub = "$sub  ·  ${c.cpu} CPU · ${c.mem}" }
-    let own = c.nix_unit.is_none()
-    list_row(mut v, "ctr-${c.name}", k, t, c.name, if own { "" } else { "NixOS" }, sub, busy) { mut v =>
+    let own = c.unit.is_none()
+    list_row(mut v, "ctr-${c.name}", k, t, c.name, if own { "" } else { "systemd" }, sub, busy) { mut v =>
         icon_button(mut v, "logs", k, "doc.text", "Logs of ${c.name}", true, .ShowLogs(.Container(c.name.clone())))
         if c.is_running() {
             icon_button(mut v, "restart", k, "arrow.clockwise", "Restart ${c.name}", ready, .ContainerDo { name: c.name.clone(), verb: .Restart })
@@ -299,7 +299,7 @@ fn container_row(mut v: ui.View<Msg>, s: State, k: Look, c: Container) {
         } else {
             icon_button(mut v, "start", k, "play.fill", "Start ${c.name}", ready, .ContainerDo { name: c.name.clone(), verb: .Start })
         }
-        icon_button(mut v, "remove", k, "trash", if own { "Remove ${c.name}" } else { "Declared in the NixOS config: remove it there" }, ready && own, .Ask(.RemoveContainer(c.name.clone())))
+        icon_button(mut v, "remove", k, "trash", if own { "Remove ${c.name}" } else { "Run by ${c.unit ?? ""}: remove that unit instead" }, ready && own, .Ask(.RemoveContainer(c.name.clone())))
     }
 }
 
@@ -360,71 +360,6 @@ fn alerts_page(mut v: ui.View<Msg>, s: State, k: Look) {
                     v.text_box("name", name, .Fixed { pt: 110.0 }, .Fixed { pt: line_h(13.0) }, st)
                     fill_line(mut v, "what", what, 13.0, ui.FACE_REGULAR, k.muted)
                 }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------- nixos
-
-fn nixos_page(mut v: ui.View<Msg>, s: State, k: Look) {
-    v.col("nixos", page_box()) { mut v =>
-        let .Some(n) = s.nix else {
-            if s.nix_error is .Some(e) { empty(mut v, "empty", k, "Couldn't read the NixOS state", e) } else { empty(mut v, "empty", k, "Loading…", "") }
-            return
-        }
-        let running = n.running() || s.busy.contains("nixos")
-        if n.reboot_needed { callout(mut v, "reboot", k, .Warn, "Restart to finish", "The new configuration has a different kernel; it runs after a restart.") }
-        if n.failed() { callout(mut v, "failed", k, .Bad, "The last upgrade failed", "Result: ${n.result}. The previous generation is still running.") }
-
-        v.col("summary", card_box(mut v, k, .Fill, 16.0, 10.0)) { mut v =>
-            v.row("head", mid(8.0)) { mut v =>
-                fill_line(mut v, "title", "Deployed", 12.0, ui.FACE_MEDIUM, k.muted)
-                button(mut v, "apply", k, .Contrast, "", if running { "Applying…" } else { "Apply config" }, !running && s.is_online() && !n.flake.is_empty(), .Ask(.ApplyNix))
-            }
-            kv(mut v, "version", k, "NixOS", n.version, .None)
-            kv(mut v, "generation", k, "Generation", "${n.generation}", .None)
-            kv(mut v, "config", k, "Config", if n.flake.is_empty() { "auto-upgrade isn't set up" } else { n.flake.clone() }, .None)
-            let (word, t): (str, Tone) = if running { ("Running now", .Warn) } else if n.failed() { ("Failed", .Bad) } else if n.result == "success" { ("Succeeded", .Good) } else { ("Not run since boot", .Idle) }
-            let last = "—"
-            if running {
-                last = if n.started is .Some(at) { "started ${fmt_when(at, s.wall)}" } else { "" }
-            } else if n.finished is .Some(at) {
-                last = fmt_when(at, s.wall)
-            } else if n.started is .Some(at) {
-                last = fmt_when(at, s.wall)
-            }
-            kv(mut v, "last", k, "Last upgrade run", "$word · $last", .Some(t))
-            kv(mut v, "next", k, "Next scheduled", if n.next_run is .Some(at) { fmt_when(at, s.wall) } else { "—" }, .None)
-            para(mut v, "note", "Apply runs the server's own nixos-upgrade.service: it fetches main from the repo, builds, and switches. Services whose config changed restart.", 12.0, ui.FACE_REGULAR, k.muted)
-        }
-        v.col("gens", card_box(mut v, k, .Fill, 16.0, 10.0)) { mut v =>
-            line(mut v, "title", "Generations", 12.0, ui.FACE_MEDIUM, k.muted)
-            for i in 0..std.num.min<u64>(n.generations.len(), 8) {
-                let g = n.generations[i]
-                let now = g.n == n.generation
-                v.row("gen-${g.n}", mid(10.0)) { mut v =>
-                    dot(mut v, "dot", k, if now { .Good } else { .Idle })
-                    line(mut v, "name", "Generation ${g.n}", 13.0, if now { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, k.text)
-                    if now { muted(mut v, "current", "current", k) }
-                    gap_x(mut v, "gap")
-                    muted(mut v, "when", fmt_when(g.at, s.wall), k)
-                }
-            }
-        }
-        v.row("out-head", mid(8.0)) { mut v =>
-            line(mut v, "title", "Output of the last run", 14.0, ui.FACE_MEDIUM, k.text)
-            gap_x(mut v, "gap")
-            if running { muted(mut v, "note", "Running…", k) }
-            button(mut v, "copy", k, .Ghost, "", "Copy", !n.log.is_empty(), .CopyNix)
-        }
-        let st = v.style(ui.Style { bg: .Some(ink(k.panel)), border_w: 1.0, border: .Some(ink(k.border)), radius: 8.0, clip_children: true, pad: ui.Insets.all(12.0) })
-        v.scroll("output", ui.Box { style: st, w: .Fill, h: .Fixed { pt: 320.0 }, gap: 1.0 }) { mut v =>
-            if n.log.is_empty() { muted(mut v, "none", "No output yet.", k) }
-            for i in 0..n.log.len() {
-                let low = n.log[i].lower()
-                let color = if low.contains("error") || low.contains("failed") { k.bad } else if low.contains("warning") { k.warn } else { k.text }
-                para(mut v, "l$i", n.log[i], 12.0, ui.FACE_MONO, color)
             }
         }
     }

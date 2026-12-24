@@ -22,7 +22,6 @@ pub enum Msg {
     LogLevel(u64)
     LogFollow
     CopyLogs
-    CopyNix
     LogReload
     LogPicker(bool)
 
@@ -41,7 +40,6 @@ pub enum Msg {
     OpenAdd
     Form { field: FormField, text: str }
     SubmitAdd
-    ApplyNix
     DismissToast(u64)
 }
 
@@ -54,8 +52,6 @@ const SIDEBAR_MAX: f32 = 340.0
 pub fn term_id() -> ui.Id { ui.key("root").child("split").child("frame").child("panel").child("terminal").child("screen") }
 
 pub fn log_scroll_id() -> ui.Id { ui.key("root").child("split").child("frame").child("panel").child("logs").child("lines") }
-
-pub fn nix_scroll_id() -> ui.Id { ui.key("root").child("split").child("frame").child("panel").child("page-5").child("nixos").child("output") }
 
 /// Everything the pointer and keyboard can do. No I/O happens here: see `State.outbox`.
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
@@ -100,7 +96,6 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .LogReload => s.fetch_logs()
         .CopyLogs => s.want_copy = .Some(s.log_text())
-        .CopyNix => if s.nix is .Some(n) { s.want_copy = .Some(lines_text(n.log)) }
         .LogPicker(open) => s.log_picker = open
 
         .TermKey { key, mods } => s.on_term_key(key, mods)
@@ -130,7 +125,6 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             .Env => s.form.env = move text
         }
         .SubmitAdd => s.submit_add()
-        .ApplyNix => s.apply_nix()
         .DismissToast(id) => s.dismiss_toast(id)
     }
 }
@@ -175,7 +169,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 
 fn shortcuts(mut v: ui.View<Msg>) {
     let cmd = ui.Mods { cmd: true }
-    for i in 0..6 { v.key(.Char { ch: '1' + i.to_u32() }, cmd, .Go(PAGES[i])) }
+    for i in 0..PAGES.len() { v.key(.Char { ch: '1' + i.to_u32() }, cmd, .Go(PAGES[i])) }
     v.key(.Char { ch: 'r' }, cmd, .Refresh)
     v.key(.Char { ch: 't' }, cmd, .Go(.Terminal))
     v.key(.Char { ch: 'b' }, ui.Mods { cmd: true, shift: true }, .ToggleSidebar)
@@ -190,7 +184,6 @@ fn page(mut v: ui.View<Msg>, s: State, k: Look) {
         .Overview => scroll_page(mut v, 0) { mut v => overview_page(mut v, s, k) }
         .Services => scroll_page(mut v, 1) { mut v => services_page(mut v, s, k) }
         .Alerts => scroll_page(mut v, 3) { mut v => alerts_page(mut v, s, k) }
-        .NixOS => scroll_page(mut v, 5) { mut v => nixos_page(mut v, s, k) }
     }
 }
 
@@ -228,13 +221,11 @@ fn sidebar(mut v: ui.View<Msg>, s: State, k: Look) {
             }
             let running = if s.running_count() is .Some(n) { "$n" } else { "" }
             let firing = if s.alerts.is_empty() { "" } else { "${s.alerts.len()}" }
-            let nix = if s.nix is .Some(n) { if n.running() { "running" } else if n.failed() { "failed" } else { "" } } else { "" }
             nav_row(mut v, s, k, .Overview, "gauge.with.needle", "")
             nav_row(mut v, s, k, .Services, "shippingbox", running)
             nav_row(mut v, s, k, .Logs, "text.alignleft", "")
             nav_row(mut v, s, k, .Alerts, "bell", firing)
             nav_row(mut v, s, k, .Terminal, "terminal", "")
-            nav_row(mut v, s, k, .NixOS, "snowflake", nix)
         }
         // The right edge drags to resize.
         v.row("edge", ui.Box { w: .Fill, h: .Fill }) { mut v =>

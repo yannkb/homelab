@@ -95,21 +95,7 @@ test "a stale log answer is dropped" {
     assert s.log_sources().len() == 2
 }
 
-test "an apply is announced only once its own run ends" {
-    let s = State { host: "pi" }
-    s.fetch_nix()
-    s.on_nix(1, parse_nixos("version=x\ngeneration=6\nActiveState=inactive\nResult=success\nExecMainStartTimestamp=@100"))
-    s.apply_nix()
-    // The previous run's result, read again before the new run starts.
-    s.fetch_nix()
-    s.on_nix(2, parse_nixos("version=x\ngeneration=6\nActiveState=inactive\nResult=success\nExecMainStartTimestamp=@100"))
-    assert s.nix_applying && s.toasts.is_empty()
-    s.fetch_nix()
-    s.on_nix(3, parse_nixos("version=x\ngeneration=7\nActiveState=inactive\nResult=success\nExecMainStartTimestamp=@200"))
-    assert !s.nix_applying && s.toasts.len() == 1
-}
-
-test "a container declared in NixOS goes through systemd" {
+test "a container run by a systemd unit goes through systemd" {
     let s = State { host: "pi" }
     s.on_inventory(.Ok(parse_inventory("@@units\ndocker-jf.service loaded active running x\n@@containers\n{\"Names\":\"jf\",\"State\":\"running\"}\n{\"Names\":\"web\",\"State\":\"running\"}\n")))
     s.container_action("jf", .Restart)

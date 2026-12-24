@@ -239,17 +239,6 @@ fn dialogs(mut v: ui.View<Msg>, s: State, k: Look) {
                 }
             }
         }
-        .ApplyNix => {
-            let repo = "the config repo"
-            if s.nix is .Some(n) {
-                let url = strip_prefix(n.flake, "git+ssh://git@")
-                repo = if cut(url, "?") is .Some((left, _)) { left } else { url }
-            }
-            let text = "Builds and switches $host to the latest main of $repo, the same run as the weekly auto-upgrade. Services whose config changed restart, and SSH may drop for a moment. If something breaks, `sudo nixos-rebuild switch --rollback` in the terminal returns to the previous generation."
-            dialog(mut v, k, 480.0, "Apply NixOS config?", text) { mut v =>
-                actions(mut v, k) { mut v => button(mut v, "apply", k, .Contrast, "", "Apply", true, .ApplyNix) }
-            }
-        }
         .RemoveContainer(name) => {
             dialog(mut v, k, 420.0, "Remove $name?", "Stops the container and deletes it. Named volumes and the image stay on the server.") { mut v =>
                 actions(mut v, k) { mut v => button(mut v, "remove", k, .Danger, "", "Remove", true, .ContainerDo { name: name.clone(), verb: .Remove }) }
@@ -262,7 +251,7 @@ fn dialogs(mut v: ui.View<Msg>, s: State, k: Look) {
                 form_row(mut v, k, 2, "Ports", "host:container, e.g. 3001:3001", s.form.ports, .Ports)
                 form_row(mut v, k, 3, "Volumes", "/host/path:/container/path, comma separated", s.form.volumes, .Volumes)
                 form_row(mut v, k, 4, "Environment", "KEY=value, comma separated", s.form.env, .Env)
-                para(mut v, "hint", "Runs with --restart unless-stopped, so it comes back after a reboot. Not part of your NixOS config.", 12.0, ui.FACE_REGULAR, k.muted)
+                para(mut v, "hint", "Runs with --restart unless-stopped, so it comes back after a reboot.", 12.0, ui.FACE_REGULAR, k.muted)
                 if s.form_error is .Some(e) { callout(mut v, "error", k, .Bad, "Can't add this container", e) }
                 actions(mut v, k) { mut v => button(mut v, "add", k, .Contrast, "", "Add", true, .SubmitAdd) }
             }

@@ -7,10 +7,10 @@ namespace homelab
 pub const SECOND: u64 = 1000000000
 
 @derive(Copy, Eq)
-pub enum Page { Overview, Services, Logs, Alerts, Terminal, NixOS }
+pub enum Page { Overview, Services, Logs, Alerts, Terminal }
 
 /// In sidebar and shortcut order.
-pub const PAGES: [Page; 6] = [.Overview, .Services, .Logs, .Alerts, .Terminal, .NixOS]
+pub const PAGES: [Page; 5] = [.Overview, .Services, .Logs, .Alerts, .Terminal]
 
 pub fn Page.title(p: Page) -> str {
     match p {
@@ -19,7 +19,6 @@ pub fn Page.title(p: Page) -> str {
         .Logs => "Logs"
         .Alerts => "Alerts"
         .Terminal => "Terminal"
-        .NixOS => "NixOS"
     }
 }
 
@@ -28,7 +27,6 @@ pub enum Modal {
     Power
     RemoveContainer(str)
     AddContainer
-    ApplyNix
 }
 
 @derive(Copy, Eq)
@@ -74,7 +72,6 @@ pub enum Job {
     /// A state-changing command; `key` marks what is busy in the UI until it finishes.
     Action { key: str, label: str, cmd: str, timeout_s: u64 }
     Logs { seq: u64, src: LogSource, level: u64 }
-    Nix { seq: u64 }
     /// Poll now; `inventory` also refreshes services and containers.
     Refresh { inventory: bool }
     /// A macOS notification banner.
@@ -99,9 +96,8 @@ pub struct State {
     win_h: f32 = 760.0
     /// kitty.app is installed.
     kitty: bool = false
-    /// Monotonic and Unix clocks, refreshed every turn.
+    /// Monotonic clock, refreshed every turn.
     now: u64 = 0
-    wall: i64 = 0
     tz_offset: i64 = 0
 
     // Connection and metrics.
@@ -153,14 +149,6 @@ pub struct State {
     /// Wheel travel not yet turned into whole lines.
     term_wheel: f32 = 0.0
 
-    // NixOS.
-    nix: Option<NixInfo> = .None
-    nix_error: Option<str> = .None
-    nix_loading: bool = false
-    nix_seq: u64 = 0
-    /// An apply was started here; announce how it ends.
-    nix_applying: bool = false
-
     modal: Option<Modal> = .None
     toasts: Vec<Toast> = []
     toast_seq: u64 = 0
@@ -178,7 +166,7 @@ pub struct State {
     /// Descriptors that wake the window loop.
     watch: Vec<i32> = []
     want_term_focus: bool = false
-    /// Scroll the logs or the NixOS output to its newest line.
+    /// Scroll the logs to their newest line.
     want_bottom: bool = false
 }
 
@@ -208,12 +196,9 @@ pub fn State.on_sample(mut s: State, move res: Result<Sample, str>, at: u64) {
     s.reevaluate()
     s.prune_toasts()
     if s.log_follow && s.page == .Logs && !s.log_loading { s.fetch_logs() }
-    if (s.page == .NixOS || s.nix_running() || s.nix_applying) && !s.nix_loading && s.is_online() { s.fetch_nix() }
 }
 
 pub fn State.is_online(s: State) -> bool { s.online == .Some(true) }
-
-pub fn State.nix_running(s: State) -> bool { if s.nix is .Some(n) { n.running() } else { false } }
 
 fn has_unit(units: Vec<Unit>, name: str) -> bool {
     for u in units {
@@ -244,16 +229,6 @@ pub fn State.on_inventory(mut s: State, move res: Result<Inventory, str>) {
 
 pub fn State.on_action_done(mut s: State, key: str, label: str, move res: Result<str, str>) {
     let _ = s.busy.remove(key)
-    if key == "nixos" {
-        match move res {
-            .Ok(_) => s.fetch_nix()
-            .Err(e) => {
-                s.nix_applying = false
-                s.toast(false, "Couldn't start the NixOS upgrade", e)
-            }
-        }
-        return
-    }
     let power = key.starts_with("power:")
     match move res {
         .Ok(_) => s.toast(true, label, "")
@@ -284,54 +259,6 @@ pub fn State.on_logs(mut s: State, seq: u64, move res: Result<Vec<LogLine>, str>
         }
         .Err(e) => s.log_error = .Some(move e)
     }
-}
-
-pub fn State.on_nix(mut s: State, seq: u64, move res: Result<NixInfo, str>) {
-    if seq != s.nix_seq { return }
-    s.nix_loading = false
-    match move res {
-        .Ok(n) => {
-            if s.nix_applying && !n.running() && s.nix_started_after(n.started) {
-                s.nix_applying = false
-                if n.failed() {
-                    s.toast(false, "NixOS upgrade failed", "See the output on the NixOS page.")
-                    s.notify("NixOS upgrade failed", "See the output on the NixOS page.")
-                } else {
-                    s.toast(true, "NixOS switched to generation ${n.generation}", "")
-                    s.notify("NixOS config applied", "Generation ${n.generation}")
-                }
-            }
-            s.want_bottom = true
-            s.nix = .Some(move n)
-            s.nix_error = .None
-        }
-        .Err(e) => s.nix_error = .Some(move e)
-    }
-}
-
-/// Whether a run that started at Unix time `t` is the one started from here.
-fn State.nix_started_after(s: State, t: Option<i64>) -> bool {
-    let .Some(at) = t else { return false }
-    let .Some(n) = s.nix else { return at > 0 }
-    at > (n.started ?? 0) || n.running()
-}
-
-pub fn State.notify(mut s: State, title: str, body: str) {
-    s.outbox.push(.Notify { title: title.clone(), body: body.clone() })
-}
-
-pub fn State.fetch_nix(mut s: State) {
-    s.nix_seq += 1
-    s.nix_loading = true
-    let seq = s.nix_seq
-    s.outbox.push(.Nix { seq })
-}
-
-pub fn State.apply_nix(mut s: State) {
-    s.modal = .None
-    if s.nix_running() { return }
-    s.nix_applying = true
-    s.run("nixos", "NixOS upgrade started", NIXOS_APPLY, 20)
 }
 
 fn State.reevaluate(mut s: State) {
@@ -383,7 +310,6 @@ pub fn State.prune_toasts(mut s: State) {
 pub fn State.refresh(mut s: State) {
     s.outbox.push(.Refresh { inventory: true })
     if s.page == .Logs { s.fetch_logs() }
-    if s.page == .NixOS { s.fetch_nix() }
 }
 
 pub fn State.go(mut s: State, page: Page) {
@@ -393,7 +319,6 @@ pub fn State.go(mut s: State, page: Page) {
     s.hover = .None
     s.log_picker = false
     if page == .Logs && s.log_lines.is_empty() && !s.log_loading { s.fetch_logs() }
-    if page == .NixOS && !s.nix_loading { s.fetch_nix() }
     if page == .Terminal {
         s.want_term = true
         s.want_term_focus = true
@@ -414,20 +339,20 @@ pub fn State.unit_action(mut s: State, unit: str, verb: Verb) {
 }
 
 pub fn State.container_action(mut s: State, name: str, verb: Verb) {
-    let nix_unit: Option<str> = .None
+    let owner: Option<str> = .None
     let found = false
     if s.inventory is .Some(inv) {
         for c in inv.containers {
             if c.name == name {
                 found = true
-                nix_unit = c.nix_unit.clone()
+                owner = c.unit.clone()
             }
         }
     }
     if !found { return }
     let label = "${verb.done()} $name"
-    // NixOS-declared containers belong to their systemd unit.
-    if nix_unit is .Some(unit) && verb != .Remove {
+    // A container run by a systemd unit belongs to that unit.
+    if owner is .Some(unit) && verb != .Remove {
         let .Ok(safe) = safe_name(unit) else { return }
         let _ = s.touched.insert(unit.clone())
         s.run("ctr:$name", label, "sudo -n systemctl ${verb.word()} ${sh_quote(safe)}", 90)

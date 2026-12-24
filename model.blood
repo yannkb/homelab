@@ -297,9 +297,9 @@ pub struct Container {
     health: str = ""
     cpu: str = ""
     mem: str = ""
-    /// Owned by a NixOS `docker-<name>.service` unit. Such containers are declared in the Nix
-    /// config: actions go through systemd and removal is not offered.
-    nix_unit: Option<str> = .None
+    /// The systemd unit that runs it, `docker-<name>.service`: actions go through systemd and
+    /// removal is not offered.
+    unit: Option<str> = .None
 }
 
 pub fn Container.is_running(c: Container) -> bool { c.state == "running" || c.state == "restarting" }
@@ -314,7 +314,7 @@ pub struct Inventory {
 /// Whether a container row already stands for this unit.
 pub fn Inventory.owns_unit(inv: Inventory, unit: str) -> bool {
     for c in inv.containers {
-        if c.nix_unit is .Some(u) && u == unit { return true }
+        if c.unit is .Some(u) && u == unit { return true }
     }
     false
 }
@@ -394,7 +394,7 @@ pub fn parse_inventory(out: str) -> Inventory {
     for c in mut containers {
         let unit = "docker-${c.name}.service"
         for u in units {
-            if u.name == unit { c.nix_unit = .Some(unit.clone()) }
+            if u.name == unit { c.unit = .Some(unit.clone()) }
         }
         for s in stats {
             if s.name == c.name {
@@ -558,110 +558,6 @@ pub fn strip_ansi(s: str) -> str {
     std.text.from_utf8_lossy(out)
 }
 
-// ---------------------------------------------------------------- NixOS
-
-/// The NixOS state, and the output of the latest `nixos-upgrade.service` run.
-pub const NIXOS_SCRIPT: str = r#"
-echo "version=$(nixos-version)"
-echo "generation=$(readlink /nix/var/nix/profiles/system | sed 's/^system-\([0-9]*\)-link$/\1/')"
-[ "$(readlink /run/booted-system/kernel)" = "$(readlink /run/current-system/kernel)" ] && echo "reboot=0" || echo "reboot=1"
-echo "flake=$(grep -ho -- '--flake [^ ]*' $(systemctl cat nixos-upgrade.service 2>/dev/null | sed -n 's/^ExecStart=\([^ ]*\).*/\1/p') 2>/dev/null | head -1 | cut -d' ' -f2)"
-systemctl show nixos-upgrade.service -p ActiveState -p Result -p ExecMainStartTimestamp -p ExecMainExitTimestamp --timestamp=unix 2>/dev/null
-systemctl show nixos-upgrade.timer -p NextElapseUSecRealtime --timestamp=unix 2>/dev/null
-echo "@@generations"
-ls -l --time-style=+%s /nix/var/nix/profiles/ 2>/dev/null | awk '$NF ~ /^\/nix\/store/ && $(NF-2) ~ /^system-[0-9]+-link$/ {print $(NF-2), $(NF-3)}'
-start=$(systemctl show nixos-upgrade.service -p ExecMainStartTimestamp --timestamp=unix --value 2>/dev/null | tr -d @)
-echo "@@log"
-[ -n "$start" ] && journalctl -u nixos-upgrade.service --since "@$start" -o cat --no-pager 2>/dev/null | tail -n 400
-# With no previous run the test above is false and exits 1, which would fail the whole poll.
-exit 0
-"#
-
-/// Runs the server's own auto-upgrade unit, so a manual apply is exactly the weekly one.
-pub const NIXOS_APPLY: str = "sudo -n systemctl start --no-block nixos-upgrade.service"
-
-@derive(Copy)
-pub struct Generation { n: u64, at: i64 }
-
-pub struct NixInfo {
-    version: str = ""
-    generation: u64 = 0
-    /// The running kernel differs from the configured one: a reboot finishes the switch.
-    reboot_needed: bool = false
-    flake: str = ""
-    /// `nixos-upgrade.service`: activating while it runs.
-    state: str = ""
-    result: str = ""
-    started: Option<i64> = .None
-    finished: Option<i64> = .None
-    next_run: Option<i64> = .None
-    /// Newest first.
-    generations: Vec<Generation> = []
-    log: Vec<str> = []
-}
-
-pub fn NixInfo.running(n: NixInfo) -> bool { n.state == "activating" || n.state == "reloading" }
-
-/// The last run failed (and none is running now).
-pub fn NixInfo.failed(n: NixInfo) -> bool { !n.running() && !n.result.is_empty() && n.result != "success" }
-
-fn unix_ts(v: str) -> Option<i64> {
-    match parse_i64_opt(strip_prefix(v, "@")) {
-        .Some(t) => if t > 0 { .Some(t) } else { .None }
-        .None => .None
-    }
-}
-
-pub fn parse_nixos(out: str) -> Result<NixInfo, str> {
-    let n = NixInfo {}
-    let section = ""
-    for line in out.lines() {
-        if line == "@@generations" || line == "@@log" {
-            section = line.clone()
-            continue
-        }
-        if section == "@@log" {
-            n.log.push(strip_ansi(line))
-            continue
-        }
-        if section == "@@generations" {
-            let w = words(line)
-            if w.len() < 2 { continue }
-            let id = parse_u64_opt(strip_suffix(strip_prefix(w[0], "system-"), "-link"))
-            let at = parse_i64_opt(w[1])
-            if id is .Some(g) {
-                if at is .Some(t) { n.generations.push(Generation { n: g, at: t }) }
-            }
-            continue
-        }
-        let .Some(kv) = cut(line, "=") else { continue }
-        let k = kv.0.clone()
-        let v = kv.1.trim()
-        if k == "version" {
-            n.version = v
-        } else if k == "generation" {
-            n.generation = u64_or(v, 0)
-        } else if k == "reboot" {
-            n.reboot_needed = v == "1"
-        } else if k == "flake" {
-            n.flake = v
-        } else if k == "ActiveState" {
-            n.state = v
-        } else if k == "Result" {
-            n.result = v
-        } else if k == "ExecMainStartTimestamp" {
-            n.started = unix_ts(v)
-        } else if k == "ExecMainExitTimestamp" {
-            n.finished = unix_ts(v)
-        } else if k == "NextElapseUSecRealtime" {
-            n.next_run = unix_ts(v)
-        }
-    }
-    if n.version.is_empty() { return .Err("not a NixOS system, or nixos-version is missing") }
-    n.generations.sort_by { a, b => b.n.cmp(a.n) }
-    .Ok(n)
-}
-
 // ---------------------------------------------------------------- commands
 
 /// Names that are safe to splice into a shell command (units, containers, images).
@@ -757,14 +653,4 @@ pub fn fmt_ago(secs: u64) -> str {
     else if secs < 3600 { "${secs / 60}m ago" }
     else if secs < 86400 { "${secs / 3600}h ago" }
     else { "${secs / 86400}d ago" }
-}
-
-/// "in 5 days", "3h ago" for a Unix time relative to `now`.
-pub fn fmt_when(t: i64, now: i64) -> str {
-    if t < now { return fmt_ago((now - t).to_u64()) }
-    let d = (t - now).to_u64()
-    if d < 60 { "in under a minute" }
-    else if d < 3600 { "in ${d / 60}m" }
-    else if d < 86400 { "in ${d / 3600}h" }
-    else { "in ${d / 86400} days" }
 }

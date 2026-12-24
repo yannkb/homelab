@@ -11,9 +11,8 @@ Everything goes over SSH; nothing is installed on the server.
 - **Overview**: host, OS and kernel, CPU, memory and temperature with about 5 minutes of history, load,
   uptime, swap, power (under-voltage), network throughput, every disk, and a services summary.
 - **Services**: systemd services, and Docker containers when Docker is installed. Start, stop, restart, view logs. Remove a
-  container. Add a container (`docker run -d --restart unless-stopped`). Containers declared in
-  the NixOS config (`docker-<name>.service`) are controlled through systemd and can't be removed
-  here; change them in the Nix config instead. "Apps" shows long-running services; "All" adds
+  container. Add a container (`docker run -d --restart unless-stopped`). Containers run by a
+  systemd unit (`docker-<name>.service`) are controlled through systemd and can't be removed here. "Apps" shows long-running services; "All" adds
   one-shot jobs and system plumbing.
 - **Logs**: the systemd journal (whole system or one service, filtered by level) or a
   container's output. "Follow" reloads every 3 s.
@@ -23,14 +22,11 @@ Everything goes over SSH; nothing is installed on the server.
 - **Power**: restart or shut down, after a confirmation.
 - **Terminal**: an SSH session inside the app (`ssh -tt <host>` in a local PTY, xterm-256color,
   scrollback with the trackpad). "Open in kitty" opens one in kitty or Terminal.app.
-- **NixOS**: version, generation, generation history, the auto-upgrade schedule, and
-  **Apply config**, which starts the server's own `nixos-upgrade.service` (fetch `main` of the config
-  repo, build, switch) and streams its output.
 - **Menu bar**: an icon tinted by status (amber for warnings, red for critical or offline) with
   host status, CPU, memory, temperature, alerts, shortcuts, and **Open at Login**. Closing the
   window keeps the app in the menu bar.
 
-Shortcuts: ⌘1 to ⌘6 switch pages, ⌘R refreshes, ⌘T opens the terminal, ⇧⌘B toggles the sidebar.
+Shortcuts: ⌘1 to ⌘5 switch pages, ⌘R refreshes, ⌘T opens the terminal, ⇧⌘B toggles the sidebar.
 
 ## Setup
 
@@ -57,8 +53,7 @@ blood test                                                          # parsing, a
 ./homelab --headless-daemon --snap out.png --page logs              # still of the live server after 9 s
 ```
 
-Scenes: `overview`, `services`, `logs`, `alerts`, `power`, `add`, `offline`, `terminal`, `nixos`. Add `--light` for the
-light theme.
+Scenes: `overview`, `services`, `logs`, `alerts`, `power`, `add`, `offline`, `terminal`. Add `--light` for the light theme.
 
 There are no threads. SSH runs as child processes whose pipes wake the UI loop in `main.blood`.
 
