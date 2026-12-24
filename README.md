@@ -55,13 +55,13 @@ blood test                                                          # parsing, a
 
 Scenes: `overview`, `services`, `logs`, `alerts`, `power`, `add`, `offline`, `terminal`. Add `--light` for the light theme.
 
-There are no threads. SSH runs as child processes whose pipes wake the UI loop in `main.blood`.
+There are no threads. SSH runs as child processes whose pipes wake the UI loop in `src/main.blood`.
 
-| File | What it holds |
+| Path | What it holds |
 | --- | --- |
-| `model.blood`, `alerts.blood` | Shell scripts for the server, parsing, alert rules |
-| `app.blood` | State and actions |
-| `remote.blood`, `term.blood` | SSH jobs, terminal session |
-| `window.blood`, `pages.blood`, `panes.blood`, `look.blood`, `chart.blood` | UI |
-| `tray.blood`, `native/homelab_mac.m` | Menu bar, Open at Login, child processes |
-| `demo.blood` | Sample data for the scenes |
+| `src/main.blood` | Entry point and the window loop |
+| `src/state/` | State and actions (`app`), server scripts and parsing (`model`), alert rules (`alerts`), sample data for the scenes (`demo`) |
+| `src/io/` | SSH jobs (`remote`), terminal session (`term`) |
+| `src/ui/` | Window, pages, dialogs, charts, menu-bar item (`tray`) |
+| `native/homelab_mac.m` | Menu bar, Open at Login, child processes |
+| `scripts/bundle.sh` | Builds and installs `Homelab.app` |
