@@ -54,6 +54,13 @@ pub enum Msg {
     Form { field: FormField, text: str }
     SubmitAdd
     DismissToast(u64)
+
+    OpenAddDownload
+    DownloadLink(str)
+    DownloadFolder(str)
+    SubmitDownload
+    DownloadDo { gid: str, name: str, verb: DlVerb }
+    ClearDownloads
 }
 
 pub const TOOLBAR_H: f32 = 48.0
@@ -158,6 +165,16 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .SubmitAdd => s.submit_add()
         .DismissToast(id) => s.dismiss_toast(id)
+
+        .OpenAddDownload => {
+            s.open_add_download()
+            cmds.focus(ui.key("root").child("dialog").child("center").child("middle").child("panel").child("link"))
+        }
+        .DownloadLink(text) => s.dl_link = move text
+        .DownloadFolder(text) => s.dl_folder = move text
+        .SubmitDownload => s.submit_download()
+        .DownloadDo { gid, name, verb } => s.download_action(gid, name, verb)
+        .ClearDownloads => s.clear_downloads()
     }
 }
 
@@ -216,6 +233,7 @@ fn page(mut v: ui.View<Msg>, s: State, k: Look) {
         .Overview => scroll_page(mut v, 0) { mut v => overview_page(mut v, s, k) }
         .Services => scroll_page(mut v, 1) { mut v => services_page(mut v, s, k) }
         .Alerts => scroll_page(mut v, 3) { mut v => alerts_page(mut v, s, k) }
+        .Downloads => scroll_page(mut v, 5) { mut v => downloads_page(mut v, s, k) }
     }
 }
 
@@ -255,6 +273,11 @@ fn sidebar(mut v: ui.View<Msg>, s: State, k: Look) {
             nav_row(mut v, s, k, .Logs, "text.alignleft", "")
             nav_row(mut v, s, k, .Alerts, "bell", firing)
             nav_row(mut v, s, k, .Terminal, "terminal", "")
+            // Only for a server that runs aria2.
+            if s.here().has_aria2() {
+                let left = if s.here().downloads is .Some(d) { d.pending() } else { 0 }
+                nav_row(mut v, s, k, .Downloads, "arrow.down.circle", if left == 0 { "" } else { "$left" })
+            }
         }
         // The right edge drags to resize.
         v.row("edge", ui.Box { w: .Fill, h: .Fill }) { mut v =>

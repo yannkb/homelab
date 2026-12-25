@@ -204,3 +204,31 @@ test "the range and process switches, and a web page button" {
     assert h.s.outbox[0].job is .Open { url } && url == "http://192.0.2.10:8081/"
     assert h.w.rect_of(row_tool("unit-list", "unit-sshd.service", "open")).is_none()
 }
+
+test "downloads pause, ask before removing, and take a link" {
+    let g = rig("downloads")
+    let page = panel().child("page-5").child("downloads")
+    g.click(page.child("active-list").child("dl-a1").child("row").child("pause").child("hit"))
+    assert g.s.servers[0].busy.contains("dl:a1") && g.s.outbox.len() == 1
+    g.click(page.child("queued-list").child("dl-b1").child("row").child("remove").child("hit"))
+    assert g.s.modal.is_some() && g.s.outbox.len() == 1
+    g.click(in_dialog("actions", "remove").child("hit"))
+    assert g.s.modal.is_none() && g.s.servers[0].busy.contains("dl:b1")
+    g.click(page.child("controls").child("add").child("hit"))
+    let at = ui.key("root").child("dialog").child("center").child("middle").child("panel")
+    g.send(.Commit { text: "https://example.org/a.iso" })
+    g.click(at.child("folders").child("pick-Movies").child("hit"))
+    assert g.s.dl_link == "https://example.org/a.iso" && g.s.dl_folder == "Movies"
+    g.click(at.child("actions").child("add").child("hit"))
+    assert g.s.modal.is_none() && g.s.servers[0].busy.contains("dl:add")
+}
+
+test "the sidebar lists downloads only for a server that runs aria2" {
+    let g = rig("overview")
+    g.click(nav("Downloads"))
+    assert g.s.page == .Downloads
+    g.s.on_downloads(0, .Ok(.None))
+    g.w.invalidate()
+    g.step()
+    assert g.w.rect_of(nav("Downloads")).is_none()
+}

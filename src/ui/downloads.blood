@@ -1,0 +1,96 @@
+/// The Downloads page and its dialogs.
+namespace homelab
+
+fn downloads_page(mut v: ui.View<Msg>, s: State, k: Look) {
+    v.col("downloads", page_box()) { mut v =>
+        let .Some(d) = s.here().downloads else {
+            if s.here().downloads_error is .Some(e) { empty(mut v, "empty", k, "Can't read the downloads", e) }
+            else if s.here().downloads_known { empty(mut v, "empty", k, "No aria2 here", "Downloads show up when aria2 runs on ${s.name()} with its RPC on.") }
+            else { empty(mut v, "empty", k, "Loading downloads", "Looking for aria2…") }
+            return
+        }
+        let now: Vec<Download> = []
+        let queued: Vec<Download> = []
+        let over: Vec<Download> = []
+        for x in d.items {
+            if x.state == .Active || x.state == .Seeding { now.push(x.clone()) } else if x.is_over() { over.push(x.clone()) } else { queued.push(x.clone()) }
+        }
+        let ready = s.is_online()
+        v.row("controls", mid(10.0)) { mut v =>
+            let facts = "↓ ${fmt_rate(d.speed().to_f32())}"
+            if s.here().downloads_disk() is .Some(disk) { facts = "$facts  ·  ${fmt_bytes(monus(disk.size, disk.used).to_f64())} free on ${disk.mount}" }
+            fill_line(mut v, "facts", facts, 13.0, ui.FACE_MEDIUM, k.text)
+            button(mut v, "clear", k, .Neutral, "", "Clear finished", ready && !over.is_empty() && !s.here().busy.contains("dl:clear"), .ClearDownloads)
+            button(mut v, "add", k, .Contrast, "plus", "Add download", ready && !s.here().busy.contains("dl:add"), .OpenAddDownload)
+        }
+        if s.here().downloads_error is .Some(e) { callout(mut v, "stale", k, .Bad, "Showing the last known downloads", e) }
+        download_list(mut v, s, k, "active", "Active", now, "Nothing is downloading", "Add a magnet link or an address.")
+        if !queued.is_empty() { download_list(mut v, s, k, "queued", "Waiting", queued, "", "") }
+        if !over.is_empty() { download_list(mut v, s, k, "over", "Finished", over, "", "") }
+    }
+}
+
+fn download_list(mut v: ui.View<Msg>, s: State, k: Look, key: str, title: str, items: Vec<Download>, none: str, hint: str) {
+    heading(mut v, "$key-title", k, "$title · ${items.len()}", "")
+    v.col("$key-list", card_box(mut v, k, .Fill, 0.0, 0.0)) { mut v =>
+        if items.is_empty() { empty(mut v, "empty", k, none, hint) }
+        for i in 0..items.len() {
+            if i > 0 { rule(mut v, "rule-$i", k) }
+            download_row(mut v, s, k, items[i])
+        }
+    }
+}
+
+fn download_row(mut v: ui.View<Msg>, s: State, k: Look, d: Download) {
+    let busy = s.here().busy.contains("dl:${d.gid}")
+    let ready = !busy && s.is_online()
+    let t: Tone = match d.state {
+        .Active | .Seeding | .Done => .Good
+        .Failed => .Bad
+        .Waiting | .Paused => .Idle
+    }
+    v.col("dl-${d.gid}", ui.Box { pad: ui.Insets { bottom: if d.is_over() { 0.0 } else { 10.0 } } }) { mut v =>
+        list_row(mut v, "row", k, t, d.name, "", d.detail(), busy) { mut v =>
+            if d.is_over() {
+                icon_button(mut v, "forget", k, "xmark", "Clear from the list; the files stay", ready, .DownloadDo { gid: d.gid.clone(), name: d.name.clone(), verb: .Forget })
+            } else {
+                if d.state == .Paused {
+                    icon_button(mut v, "resume", k, "play.fill", "Resume", ready, .DownloadDo { gid: d.gid.clone(), name: d.name.clone(), verb: .Resume })
+                } else {
+                    icon_button(mut v, "pause", k, "pause.fill", "Pause", ready, .DownloadDo { gid: d.gid.clone(), name: d.name.clone(), verb: .Pause })
+                }
+                icon_button(mut v, "remove", k, "trash", "Remove", ready, .Ask(.RemoveDownload { gid: d.gid.clone(), name: d.name.clone() }))
+            }
+        }
+        if !d.is_over() {
+            // Under the words, clear of the dot. The limits are out of reach: a full bar is good news here.
+            v.row("progress", ui.Box { pad: ui.Insets { left: 34.0, right: 14.0 } }) { mut v => bar(mut v, "bar", k, s.content_w() - 50.0, d.pct(), 200.0, 200.0) }
+        }
+    }
+}
+
+fn add_download_dialog(mut v: ui.View<Msg>, s: State, k: Look) {
+    let into = if s.here().downloads is .Some(d) { d.dir.clone() } else { "" }
+    dialog(mut v, k, 500.0, "Add download", "aria2 on ${s.name()} fetches it into $into.") { mut v =>
+        add_download_fields(mut v, s, k)
+        actions(mut v, k) { mut v => button(mut v, "add", k, .Contrast, "", "Add", !s.dl_link.trim().is_empty(), .SubmitDownload) }
+    }
+}
+
+fn add_download_fields(mut v: ui.View<Msg>, s: State, k: Look) {
+    line(mut v, "link-label", "Link", 12.0, ui.FACE_MEDIUM, k.text)
+    input(mut v, "link", k, "magnet:?… or https://…", s.dl_link, 10.0) { move t => .DownloadLink(move t) }
+    v.on_key(.Enter, ui.Mods {}, .SubmitDownload)
+    line(mut v, "folder-label", "Folder inside it, optional", 12.0, ui.FACE_MEDIUM, k.text)
+    input(mut v, "folder", k, "e.g. Movies", s.dl_folder, 10.0) { move t => .DownloadFolder(move t) }
+    v.on_key(.Enter, ui.Mods {}, .SubmitDownload)
+    if s.here().downloads is .Some(d) && !d.folders.is_empty() {
+        v.row("folders", mid(6.0)) { mut v =>
+            for i in 0..std.num.min<u64>(d.folders.len(), 5) {
+                let f = d.folders[i]
+                button(mut v, "pick-$f", k, if s.dl_folder == f { .Contrast } else { .Neutral }, "", f, true, .DownloadFolder(f.clone()))
+            }
+        }
+    }
+    if s.form_error is .Some(e) { callout(mut v, "error", k, .Bad, "Can't add this download", e) }
+}
