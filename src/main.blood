@@ -18,7 +18,7 @@ fn spec(s: State) -> ui.app.WindowSpec {
 
 /// Draws one scene without a window or a server and writes it as a PNG.
 fn snap(path: str, scene: str, light: bool) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
-    let s = State.new(["jellypi"])
+    let s = State.new(["beelink"])
     s.dark = !light
     s.fit_term()
     if !load_scene(mut s, scene) {

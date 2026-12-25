@@ -36,7 +36,7 @@ Shortcuts: ⌘1 to ⌘5 switch pages, ⌘R refreshes, ⌘T opens the terminal, �
 ## Setup
 
 Each server must be reachable with `ssh <host>` without a password prompt (key auth), and
-`sudo -n systemctl …` must work for restarts and power actions. The first run shows `jellypi` from
+`sudo -n systemctl …` must work for restarts and power actions. The first run shows `beelink` from
 `~/.ssh/config`; add your own servers in the app. `HOMELAB_HOST=a,b` replaces the list for one run.
 
 ```sh

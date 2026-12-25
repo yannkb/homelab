@@ -182,7 +182,7 @@ pub struct State {
 pub fn State.new(hosts: Vec<str>) -> State {
     let s = State { servers: [] }
     for h in hosts { let _ = s.add_host(h) }
-    if s.servers.is_empty() { let _ = s.add_host("jellypi") }
+    if s.servers.is_empty() { let _ = s.add_host("beelink") }
     s.at = 0
     s
 }
