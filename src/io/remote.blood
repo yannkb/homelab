@@ -3,7 +3,7 @@
 ///
 /// There are no threads. Each request is a child process whose pipes the window loop watches;
 /// `Backend.pump` reads what arrived and hands finished answers to the state. Requests run in
-/// lanes, one at a time per lane: polls, downloads, actions, and reads, so a long action (an image pull)
+/// lanes, one at a time per lane: polls, actions, and reads, so a long action (an image pull)
 /// never holds up the logs or the metrics.
 namespace homelab
 
@@ -28,13 +28,12 @@ pub extern service HlSys {
 }
 
 @derive(Copy, Eq)
-enum Lane { Poll, Downloads, Work, Read, Loose }
+enum Lane { Poll, Work, Read, Loose }
 
 /// What to do with a child's output once it exits.
 enum Task {
     Sample
     Services
-    Downloads
     Action { key: str, label: str }
     Logs { seq: u64, src: LogSource }
     /// The server's open ports, then which of them hold a web page.
@@ -68,8 +67,6 @@ pub struct Backend {
     waiting: Vec<Request> = []
     running: Vec<Child> = []
     next_poll: u64 = 0
-    /// When the last look at the downloads ended; None asks for one now.
-    downloads_at: Option<u64> = .None
     want_inventory: bool = true
     polls: u64 = 0
     /// Finished with, but the window loop may still watch them; see `Backend.close_done`.
@@ -117,10 +114,7 @@ pub fn Backend.submit(mut b: Backend, move job: Job, kitty: bool) {
     match move job {
         .Refresh { inventory } => {
             b.next_poll = 0
-            if inventory {
-                b.want_inventory = true
-                b.downloads_at = .None
-            }
+            if inventory { b.want_inventory = true }
         }
         .Action { key, label, cmd, timeout_s } => {
             let argv = ssh_argv(b.host, cmd)
@@ -175,11 +169,6 @@ pub fn Backend.pump(mut b: Backend, mut s: State) -> bool needs { HlSys } {
         b.waiting.push(Request { lane: .Poll, task: .Sample, argv: move argv, timeout_s: 12 })
         // Set for real when this poll ends.
         b.next_poll = std.u64.MAX
-    }
-    let due = if b.downloads_at is .Some(t) { monus(s.now, t) >= s.downloads_pause(at) } else { true }
-    if due && s.servers[at].is_online() && !b.lane_busy(.Downloads) {
-        b.downloads_at = .Some(s.now)
-        b.waiting.push(Request { lane: .Downloads, task: .Downloads, argv: script_argv(b.host, downloads_script()), timeout_s: 15 })
     }
     if s.servers[at].links_due is .Some(due) && s.now >= due && s.servers[at].is_online() {
         s.servers[at].links_due = .None
@@ -310,16 +299,7 @@ fn Backend.finish(mut b: Backend, mut s: State, move task: Task, move res: Resul
             // A refresh asked for meanwhile has already pulled the next poll forward.
             if b.next_poll == std.u64.MAX { b.next_poll = s.now + POLL_PAUSE }
         }
-        .Downloads => {
-            // An action that ended meanwhile has already asked for another look.
-            if b.downloads_at.is_some() { b.downloads_at = .Some(s.now) }
-            s.on_downloads(at, match move res {
-                .Ok(out) => parse_downloads(out)
-                .Err(e) => .Err(move e)
-            })
-        }
         .Action { key, label } => {
-            b.downloads_at = .None
             b.next_poll = 0
             b.want_inventory = true
             s.on_action_done(at, key, label, move res)

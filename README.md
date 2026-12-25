@@ -27,15 +27,11 @@ Everything goes over SSH; nothing is installed on the servers.
 - **Power**: restart or shut down, after a confirmation.
 - **Terminal**: an SSH session inside the app (`ssh -tt <host>` in a local PTY, xterm-256color,
   scrollback with the trackpad). "Open in kitty" opens one in kitty or Terminal.app.
-- **Downloads**: shown when [aria2](https://aria2.github.io) runs on the server with its RPC on. Progress, speed,
-  time left and free space; add a magnet link or an address, pause, resume, remove, clear the finished
-  ones. A finished or failed download posts a macOS notification. The app calls aria2 from the server
-  over SSH, so the RPC port can stay closed and the secret stays there. It needs `curl` and `pgrep`.
 - **Menu bar**: an icon tinted by status (amber for warnings, red for critical or offline) with
   host status, CPU, memory, temperature, alerts, shortcuts, and **Open at Login**. Closing the
   window keeps the app in the menu bar.
 
-Shortcuts: ⌘1 to ⌘6 switch pages, ⌘R refreshes, ⌘T opens the terminal, ⇧⌘B toggles the sidebar.
+Shortcuts: ⌘1 to ⌘5 switch pages, ⌘R refreshes, ⌘T opens the terminal, ⇧⌘B toggles the sidebar.
 
 ## Setup
 
@@ -70,15 +66,15 @@ blood test                                                          # parsing, a
 ./homelab --headless-daemon --snap out.png --page logs              # still of the live server after 9 s
 ```
 
-Scenes: `overview`, `services`, `logs`, `alerts`, `power`, `add`, `offline`, `terminal`, `history`, `servers`, `downloads`, `add-download`. Add `--light` for the light theme.
+Scenes: `overview`, `services`, `logs`, `alerts`, `power`, `add`, `offline`, `terminal`, `history`, `servers`. Add `--light` for the light theme.
 
 There are no threads. SSH runs as child processes whose pipes wake the UI loop in `src/main.blood`.
 
 | Path | What it holds |
 | --- | --- |
 | `src/main.blood` | Entry point and the window loop |
-| `src/state/` | State and actions (`app`), one server (`server`), server scripts and parsing (`model`), alert rules (`alerts`), limits and snoozes (`settings`), aria2 (`downloads`), the longer charts (`history`), sample data for the scenes (`demo`) |
+| `src/state/` | State and actions (`app`), one server (`server`), server scripts and parsing (`model`), alert rules (`alerts`), limits and snoozes (`settings`), the longer charts (`history`), sample data for the scenes (`demo`) |
 | `src/io/` | SSH jobs (`remote`), terminal session (`term`), saved files (`store`) |
-| `src/ui/` | Window, pages (`downloads` has its own file), dialogs, charts, menu-bar item (`tray`) |
+| `src/ui/` | Window, pages, dialogs, charts, menu-bar item (`tray`) |
 | `native/homelab_mac.m` | Menu bar, Open at Login, child processes |
 | `scripts/bundle.sh` | Builds and installs `Homelab.app` |

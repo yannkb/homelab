@@ -251,12 +251,6 @@ fn dialogs(mut v: ui.View<Msg>, s: State, k: Look) {
                 actions(mut v, k) { mut v => button(mut v, "remove", k, .Danger, "", "Remove", true, .ContainerDo { name: name.clone(), verb: .Remove }) }
             }
         }
-        .AddDownload => add_download_dialog(mut v, s, k)
-        .RemoveDownload { gid, name } => {
-            dialog(mut v, k, 420.0, "Remove this download?", "$name stops and leaves the list. What it already fetched stays in the download folder.") { mut v =>
-                actions(mut v, k) { mut v => button(mut v, "remove", k, .Danger, "", "Remove", true, .DownloadDo { gid: gid.clone(), name: name.clone(), verb: .Remove }) }
-            }
-        }
         .AddContainer => {
             dialog(mut v, k, 500.0, "Add container", "Pull an image and run it on the server with Docker.") { mut v =>
                 form_row(mut v, k, 0, "Name", "e.g. uptime-kuma", s.form.name, .Name)

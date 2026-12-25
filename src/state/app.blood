@@ -7,10 +7,10 @@ namespace homelab
 pub const SECOND: u64 = 1000000000
 
 @derive(Copy, Eq)
-pub enum Page { Overview, Services, Logs, Alerts, Terminal, Downloads }
+pub enum Page { Overview, Services, Logs, Alerts, Terminal }
 
 /// In sidebar and shortcut order.
-pub const PAGES: [Page; 6] = [.Overview, .Services, .Logs, .Alerts, .Terminal, .Downloads]
+pub const PAGES: [Page; 5] = [.Overview, .Services, .Logs, .Alerts, .Terminal]
 
 pub fn Page.title(p: Page) -> str {
     match p {
@@ -19,7 +19,6 @@ pub fn Page.title(p: Page) -> str {
         .Logs => "Logs"
         .Alerts => "Alerts"
         .Terminal => "Terminal"
-        .Downloads => "Downloads"
     }
 }
 
@@ -29,8 +28,6 @@ pub enum Modal {
     RemoveContainer(str)
     AddContainer
     Servers
-    AddDownload
-    RemoveDownload { gid: str, name: str }
 }
 
 @derive(Copy, Eq)
@@ -144,10 +141,6 @@ pub struct State {
     log_seq: u64 = 0
     log_follow: bool = false
     log_picker: bool = false
-
-    // Downloads: the add dialog.
-    dl_link: str = ""
-    dl_folder: str = ""
 
     /// Alerts of every server as they fired and cleared, oldest first.
     alert_log: Vec<AlertEvent> = []
@@ -267,7 +260,6 @@ fn State.arrive(mut s: State) {
     // An answer still on its way is for the other server.
     s.log_seq += 1
     s.term_wheel = 0.0
-    s.dl_folder = ""
     let page = s.page
     s.go(page)
 }
@@ -357,34 +349,6 @@ pub fn State.on_inventory(mut s: State, i: u64, move res: Result<Inventory, str>
     s.reevaluate(i)
 }
 
-/// How long after one look at the downloads the next is due. A finished download is announced
-/// even while another page shows, so the looking never stops.
-pub fn State.downloads_pause(s: State, i: u64) -> u64 { if i == s.at && s.page == .Downloads && s.window_open { 2500000000 } else { 30 * SECOND } }
-
-pub fn State.on_downloads(mut s: State, i: u64, move res: Result<Option<Downloads>, str>) {
-    match move res {
-        .Ok(found) => {
-            // Those already over at the first look are shown, not announced. Each is announced once:
-            // aria2 checks finished files again after a restart.
-            let announce = s.servers[i].downloads_known
-            if found is .Some(d) {
-                let from = s.label(i)
-                let to = s.servers[i].id
-                for x in d.items {
-                    let ending = x.ending()
-                    if ending.is_empty() || !s.servers[i].downloads_over.insert(ending) || !announce { continue }
-                    let title = if x.state == .Failed { "Download failed" } else { "Download finished" }
-                    s.outbox.push(Post { to, job: .Notify { from: from.clone(), title, body: if x.error.is_empty() { x.name.clone() } else { "${x.name}: ${x.error}" } } })
-                }
-            }
-            s.servers[i].downloads = move found
-            s.servers[i].downloads_error = .None
-            s.servers[i].downloads_known = true
-        }
-        .Err(e) => s.servers[i].downloads_error = .Some(move e)
-    }
-}
-
 pub fn State.on_action_done(mut s: State, i: u64, key: str, label: str, move res: Result<str, str>) {
     let _ = s.servers[i].busy.remove(key)
     let power = key.starts_with("power:")
@@ -403,12 +367,6 @@ pub fn State.on_action_done(mut s: State, i: u64, key: str, label: str, move res
                 s.form = s.servers[i].form_sent.clone()
                 s.form_error = .Some(e.clone())
                 s.modal = .Some(.AddContainer)
-            }
-            if key == "dl:add" && i == s.at {
-                s.dl_link = s.servers[i].sent_link.clone()
-                s.dl_folder = s.servers[i].sent_folder.clone()
-                s.form_error = .Some(e.clone())
-                s.modal = .Some(.AddDownload)
             }
             s.toast(false, "$title failed", e)
         }
@@ -648,34 +606,6 @@ pub fn State.submit_add(mut s: State) {
         .Err(e) => s.form_error = .Some(e.clone())
     }
 }
-
-pub fn State.open_add_download(mut s: State) {
-    s.dl_link = ""
-    s.form_error = .None
-    s.modal = .Some(.AddDownload)
-}
-
-pub fn State.submit_download(mut s: State) {
-    match add_download_command(s.dl_link, s.dl_folder) {
-        .Ok(cmd) => {
-            s.form_error = .None
-            s.modal = .None
-            let i = s.at
-            s.servers[i].sent_link = s.dl_link.clone()
-            s.servers[i].sent_folder = s.dl_folder.clone()
-            s.run("dl:add", "Added the download", cmd, 30)
-        }
-        .Err(e) => s.form_error = .Some(e.clone())
-    }
-}
-
-pub fn State.download_action(mut s: State, gid: str, name: str, verb: DlVerb) {
-    s.modal = .None
-    let .Ok(cmd) = download_command(gid, verb) else { return }
-    s.run("dl:$gid", "${verb.done()} $name", cmd, 30)
-}
-
-pub fn State.clear_downloads(mut s: State) { s.run("dl:clear", "Cleared the finished downloads", clear_downloads_command(), 30) }
 
 pub fn State.do_power(mut s: State, p: Power) {
     s.modal = .None

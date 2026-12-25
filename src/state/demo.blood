@@ -1,7 +1,7 @@
 /// Sample data for headless scenes (`--scene NAME`), so the UI can be checked without a server.
 namespace homelab
 
-pub const SCENES: [str; 12] = ["overview", "services", "logs", "alerts", "power", "add", "offline", "terminal", "history", "servers", "downloads", "add-download"]
+pub const SCENES: [str; 10] = ["overview", "services", "logs", "alerts", "power", "add", "offline", "terminal", "history", "servers"]
 
 fn wobble(i: u64, amp: f64, speed: f64) -> f64 { std.f64.sin(i.to_f64() * speed) * amp }
 
@@ -64,11 +64,6 @@ const DEMO_LOGS: str = r#"{"__REALTIME_TIMESTAMP":"1796515771000000","MESSAGE":"
 {"__REALTIME_TIMESTAMP":"1796515806000000","MESSAGE":"magicsock: derp-4 connected; connGen=1","PRIORITY":"6","SYSLOG_IDENTIFIER":"tailscaled"}
 {"__REALTIME_TIMESTAMP":"1796515813000000","MESSAGE":"usb 2-1: reset SuperSpeed USB device number 2 using xhci_hcd. A longer line, so that wrapping under the message column shows in the still as well as in the app.","PRIORITY":"4","SYSLOG_IDENTIFIER":"kernel"}"#
 
-const DEMO_DOWNLOADS: str = r#"dir=/mnt/usb1/incoming
-folder=Movies
-folder=Series
-{"id":"h","jsonrpc":"2.0","result":[[[{"gid":"a1","status":"active","totalLength":"6203355136","completedLength":"2791509811","downloadSpeed":"11534336","connections":"42","bittorrent":{"info":{"name":"ubuntu-26.04-desktop-amd64.iso"}},"files":[]},{"gid":"a2","status":"active","totalLength":"0","completedLength":"0","downloadSpeed":"0","connections":"1","files":[{"path":"[METADATA]debian-13.2.0-arm64-netinst.iso","uris":[]}]}]],[[{"gid":"b1","status":"paused","totalLength":"4700372992","completedLength":"940074598","downloadSpeed":"0","connections":"0","files":[{"path":"/mnt/usb1/incoming/Fedora-Workstation-44.iso","uris":[]}]},{"gid":"b2","status":"waiting","totalLength":"0","completedLength":"0","downloadSpeed":"0","connections":"0","files":[{"path":"","uris":[{"uri":"https://example.org/archlinux.iso"}]}]}]],[[{"gid":"c1","status":"complete","totalLength":"1288490188","completedLength":"1288490188","downloadSpeed":"0","connections":"0","files":[{"path":"/mnt/usb1/incoming/alpine-3.24.iso","uris":[]}]},{"gid":"c2","status":"error","totalLength":"0","completedLength":"0","downloadSpeed":"0","connections":"0","errorMessage":"Resource not found","files":[{"path":"","uris":[{"uri":"https://example.org/gone.iso"}]}]},{"gid":"c3","status":"complete","totalLength":"20","completedLength":"20","followedBy":["a1"],"files":[{"path":"[METADATA]ubuntu","uris":[]}]},{"gid":"c4","status":"removed","files":[]}]]]}"#
-
 const DEMO_TERM: str = "\x1b[1;32mpi@raspberrypi\x1b[0m:\x1b[1;34m~\x1b[0m$$ systemctl --failed\r
   UNIT                       LOAD   ACTIVE SUB    DESCRIPTION\r
 \x1b[31m●\x1b[0m usb-mount-watchdog.service loaded \x1b[1;31mfailed failed\x1b[0m USB mount watchdog\r
@@ -117,9 +112,6 @@ pub fn load_scene(mut s: State, name: str) -> bool {
     }
     if name == "services" || name == "add" { s.page = .Services }
     if name == "add" { s.open_add() }
-    s.on_downloads(0, parse_downloads(DEMO_DOWNLOADS))
-    if name == "downloads" || name == "add-download" { s.page = .Downloads }
-    if name == "add-download" { s.open_add_download() }
     if name == "power" { s.modal = .Some(.Power) }
     if name == "alerts" { s.page = .Alerts }
     if name == "logs" {

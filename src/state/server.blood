@@ -31,17 +31,6 @@ pub struct Server {
     links_for: str = ""
     links_due: Option<u64> = .None
 
-    // Downloads.
-    /// None when no aria2 runs there, or before the first look; `downloads_known` tells which.
-    downloads: Option<Downloads> = .None
-    downloads_error: Option<str> = .None
-    downloads_known: bool = false
-    /// The link and folder last submitted here, to show again if adding fails.
-    sent_link: str = ""
-    sent_folder: str = ""
-    /// Endings already seen; see `Download.ending`.
-    downloads_over: Set<str> = Set.new()
-
     // Alerts.
     alerts: Vec<Alert> = []
     /// True right now, but snoozed.
@@ -71,23 +60,6 @@ pub fn Server.worst_alert(v: Server) -> Option<Severity> {
     if v.alerts.is_empty() { return .None }
     for a in v.alerts { if a.severity == .Critical { return .Some(.Critical) } }
     .Some(.Warning)
-}
-
-/// Whether aria2 runs there, even when it refuses to answer. Errors from ssh don't count.
-pub fn Server.has_aria2(v: Server) -> bool { v.downloads.is_some() || (v.downloads_error ?? "").starts_with("aria2") }
-
-/// The disk the downloads land on: the longest mount that holds their folder.
-pub fn Server.downloads_disk(v: Server) -> Option<Disk> {
-    let .Some(d) = v.downloads else { return .None }
-    let .Some(m) = v.metrics.last else { return .None }
-    let best: Option<Disk> = .None
-    if d.dir.is_empty() { return best }
-    for x in m.disks {
-        let inside = x.mount == "/" || d.dir == x.mount || d.dir.starts_with("${x.mount}/")
-        let longer = if best is .Some(b) { x.mount.len() > b.mount.len() } else { true }
-        if inside && longer { best = .Some(x.clone()) }
-    }
-    best
 }
 
 /// What the Services page shows by default: running containers and long-running app services.
