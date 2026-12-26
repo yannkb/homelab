@@ -58,6 +58,7 @@ pub fn term_key(key: ui.KeyIn, mods: ui.Mods) -> Option<vt.KeyEvent> {
         .Enter => .Enter
         .Escape => .Escape
         .Backspace => .Backspace
+        .Insert => .Insert
         .Delete => .Delete
         .Home => .Home
         .End => .End
@@ -152,7 +153,7 @@ fn Session.open(mut x: Session, mut s: State, i: u64, program: str, args: [str],
     s.servers[i].term_out.clear()
     let options = pty.SpawnOptions {
         cwd: home.clone()
-        env: .Overlay([("TERM", "xterm-256color"), ("COLORTERM", "truecolor")])
+        env: .Overlay { set: [("TERM", "xterm-256color"), ("COLORTERM", "truecolor")] }
         size: pty.WinSize.new(s.term_rows.to_u16(), s.term_cols.to_u16())
     }
     match move (try pty.Pty.spawn(program, args, options)) {
