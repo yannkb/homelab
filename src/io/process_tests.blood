@@ -25,6 +25,36 @@ test "finished requests give their descriptors back" {
     }
 }
 
+test "the temperature comes from the CPU's sensors, or the first one when none is known" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.FsSys, std.sys.SystemEnv, std.sys.Clock.Live } {
+        // The Beelink's six sensors, a Raspberry Pi's, an unknown board's, and none at all.
+        let boards: Vec<(Vec<(str, str)>, str)> = [
+            ([("INT3400 Thermal", "20000"), ("STR0", "-273150"), ("acpitz", "0"), ("PNIT", "61000"), ("soc_dts0", "49000"), ("soc_dts1", "51000")], "temp=51000")
+            ([("cpu-thermal", "47225")], "temp=47225")
+            ([("board-thermal", "38000"), ("gpu-thermal", "45000")], "temp=38000")
+            ([], "temp=")
+        ]
+        for (zones, want) in boards {
+            let tmp = std.r#test.TempDir.with_prefix("homelab")?
+            for i in 0..zones.len() {
+                let (kind, value) = zones[i].clone()
+                let zone = "${tmp.path()}/thermal_zone$i"
+                assert (try std.sys.Fs.make_dir_all(zone)).is_ok()
+                assert (try std.sys.write_text("$zone/type", "$kind\n")).is_ok()
+                assert (try std.sys.write_text("$zone/temp", "$value\n")).is_ok()
+            }
+            let c = std.sys.command("sh")
+            // A Mac has no os-release, and `sh` stops when `.` finds no file.
+            c.args = ["-c", METRICS_SCRIPT.replace("/sys/class/thermal", tmp.path()).replace(". /etc/os-release", ":")]
+            let out = (try std.sys.Process.run_status(c)).ok()
+            let got = ""
+            if out is .Some(o) { for l in o.stdout.lines() { if l.starts_with("temp=") { got = "$got$l" } } }
+            assert got == want
+            std.r#test.TempDir.close(move tmp)?
+        }
+    }
+}
+
 test "a paste larger than the terminal's buffer goes through" {
     provide { HlSys, pty.PtySys, std.os.Libc, std.sys.Clock.Live } {
         let s = State.new(["pi"])

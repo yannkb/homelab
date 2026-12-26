@@ -60,6 +60,8 @@ pub struct ProcUse {
 }
 
 /// The shell script the poller runs over SSH. One `key=value` line per fact.
+/// `temp` is the hottest of the CPU's sensors: a PC's first one can be a placeholder that never
+/// moves, so it only serves when no CPU sensor is found.
 pub const METRICS_SCRIPT: str = r#"
 echo "host=$(hostname)"
 echo "model=$(tr -d '\0' </proc/device-tree/model 2>/dev/null)"
@@ -70,7 +72,11 @@ echo "load=$(cut -d' ' -f1-3 /proc/loadavg)"
 echo "nproc=$(nproc)"
 head -1 /proc/stat | sed 's/^cpu */cpu=/'
 awk '/^MemTotal/{t=$2}/^MemAvailable/{a=$2}/^SwapTotal/{st=$2}/^SwapFree/{sf=$2}END{print "mem="t" "a" "st" "sf}' /proc/meminfo
-echo "temp=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)"
+t=; for z in /sys/class/thermal/thermal_zone*; do
+  read -r k <$z/type && read -r v <$z/temp || continue
+  case $k in cpu*|soc*|x86_pkg_temp) [ "$v" -gt "${t:-0}" ] && t=$v;; esac
+done 2>/dev/null
+echo "temp=${t:-$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)}"
 df -P -B1 -x tmpfs -x devtmpfs -x efivarfs -x overlay -x squashfs 2>/dev/null | awk 'NR>1{print "disk="$6" "$2" "$3}'
 awk 'NR>2{sub(":"," ");if($1!="lo"){rx+=$2;tx+=$10}}END{print "net="rx" "tx}' /proc/net/dev
 echo "failed=$(systemctl --failed --no-legend --plain --no-pager 2>/dev/null | awk '{print $1}' | paste -sd, -)"
