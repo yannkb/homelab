@@ -7,13 +7,14 @@ namespace homelab
 pub const SECOND: u64 = 1000000000
 
 @derive(Copy, Eq)
-pub enum Page { Overview, Services, Logs, Alerts, Terminal }
+pub enum Page { Devices, Overview, Services, Logs, Alerts, Terminal }
 
-/// In sidebar and shortcut order.
+/// The pages of one server, in sidebar and shortcut order.
 pub const PAGES: [Page; 5] = [.Overview, .Services, .Logs, .Alerts, .Terminal]
 
 pub fn Page.title(p: Page) -> str {
     match p {
+        .Devices => "Devices"
         .Overview => "Overview"
         .Services => "Services"
         .Logs => "Logs"
@@ -27,7 +28,6 @@ pub enum Modal {
     Power
     RemoveContainer(str)
     AddContainer
-    Servers
 }
 
 @derive(Copy, Eq)
@@ -87,6 +87,9 @@ pub enum Job {
 /// A job and the id of the server it is for.
 pub struct Post { to: u64, job: Job }
 
+/// Stands for this Mac where a server's id goes; servers count from 1.
+pub const THIS_MAC: u64 = 0
+
 /// A finished minute to add to the history kept on disk.
 pub struct Record { host: str, minute: Minute }
 
@@ -94,8 +97,9 @@ pub struct Record { host: str, minute: Minute }
 pub enum FormField { Name, Image, Ports, Volumes, Env }
 
 pub struct State {
-    /// Never empty.
     servers: Vec<Server>
+    /// Stands in for `here` while there is no server.
+    nobody: Server = Server { id: std.u64.MAX, host: "" }
     /// The one on screen.
     at: u64 = 0
     next_id: u64 = 1
@@ -103,6 +107,21 @@ pub struct State {
     snoozes: Vec<Snooze> = []
     /// The saved server list, when `HOMELAB_HOST` stands in for it.
     kept_servers: Option<Vec<str>> = .None
+    /// The saved devices, kept as they are for the same run.
+    kept_devices: Vec<Known> = []
+
+    // The private network.
+    /// Everything on it, this Mac first.
+    devices: Vec<Device> = []
+    /// Hosts of the SSH config; None until they were read.
+    ssh_hosts: Option<Vec<SshHost>> = .None
+    /// Why `devices` may be out of date.
+    tail_error: Option<str> = .None
+    tail_failures: u64 = 0
+    /// When the network last answered; 0 for never.
+    tail_at: u64 = 0
+    mac: Metrics = Metrics {}
+    battery: Option<str> = .None
 
     page: Page = .Overview
     dark: bool = true
@@ -155,8 +174,6 @@ pub struct State {
     term_wheel: f32 = 0.0
 
     modal: Option<Modal> = .None
-    /// The host typed in the Servers dialog.
-    new_host: str = ""
     toasts: Vec<Toast> = []
     toast_seq: u64 = 0
 
@@ -178,11 +195,10 @@ pub struct State {
     want_bottom: bool = false
 }
 
-/// The state for `hosts`, or for the default server when there are none.
+/// The state for `hosts`. The private network adds its own later; see `link_servers`.
 pub fn State.new(hosts: Vec<str>) -> State {
     let s = State { servers: [] }
     for h in hosts { let _ = s.add_host(h) }
-    if s.servers.is_empty() { let _ = s.add_host("beelink") }
     s.at = 0
     s
 }
@@ -191,20 +207,20 @@ pub fn State.new(hosts: Vec<str>) -> State {
 pub fn State.settings(s: State) -> Settings {
     let hosts: Vec<str> = []
     for v in s.servers { hosts.push(v.host.clone()) }
-    Settings { servers: if s.kept_servers is .Some(k) { k.clone() } else { hosts }, limits: s.limits.clone(), snoozes: s.snoozes.clone() }
+    Settings { servers: if s.kept_servers is .Some(k) { k.clone() } else { hosts }, limits: s.limits.clone(), snoozes: s.snoozes.clone(), devices: if s.kept_servers.is_some() { s.kept_devices.clone() } else { s.known() } }
 }
 
 // ---------------------------------------------------------------- servers
 
-/// The server on screen.
-pub fn State.here(s: State) -> view Server { s.servers[s.at] }
+/// The server on screen, or an empty one while there is none.
+pub fn State.here(s: State) -> view Server { if s.at < s.servers.len() { s.servers[s.at] } else { s.nobody } }
 
 pub fn State.index_of(s: State, id: u64) -> Option<u64> {
     for i in 0..s.servers.len() { if s.servers[i].id == id { return .Some(i) } }
     .None
 }
 
-/// Adds a server and shows it, or says why not.
+/// Adds a server, or says why not.
 fn State.add_host(mut s: State, raw: str) -> Result<u64, str> {
     let host = safe_name(raw)?
     for v in s.servers { if v.host == host { return .Err("$host is already in the list") } }
@@ -213,21 +229,7 @@ fn State.add_host(mut s: State, raw: str) -> Result<u64, str> {
     .Ok(s.servers.len() - 1)
 }
 
-pub fn State.add_server(mut s: State) {
-    let raw = s.new_host.clone()
-    match s.add_host(raw) {
-        .Ok(i) => {
-            s.new_host = ""
-            s.form_error = .None
-            s.want_save = true
-            s.select(s.servers[i].id)
-        }
-        .Err(e) => s.form_error = .Some(e.clone())
-    }
-}
-
 pub fn State.remove_server(mut s: State, id: u64) {
-    if s.servers.len() < 2 { return }
     let .Some(i) = s.index_of(id) else { return }
     let shown = s.here().id
     let _ = try s.servers.remove(i)
@@ -237,6 +239,9 @@ pub fn State.remove_server(mut s: State, id: u64) {
         return
     }
     s.at = 0
+    // A dialog or a terminal was for the server that left; the next click or key must not reach another.
+    s.modal = .None
+    s.go(.Devices)
     s.arrive()
 }
 
@@ -244,7 +249,10 @@ pub fn State.select(mut s: State, id: u64) {
     let .Some(i) = s.index_of(id) else { return }
     // A dialog names the server it was opened for; it must not act on another one.
     s.modal = .None
-    if i == s.at { return }
+    // Devices belongs to no server, so picking one leaves it.
+    let from_devices = s.page == .Devices
+    if from_devices { s.page = .Overview }
+    if i == s.at && !from_devices { return }
     s.at = i
     s.arrive()
 }
@@ -514,6 +522,7 @@ pub fn State.prune_toasts(mut s: State) {
 }
 
 pub fn State.refresh(mut s: State) {
+    s.outbox.push(Post { to: THIS_MAC, job: .Refresh { inventory: true } })
     for i in 0..s.servers.len() {
         s.outbox.push(Post { to: s.servers[i].id, job: .Refresh { inventory: true } })
         s.servers[i].links_due = .Some(s.now)
@@ -521,7 +530,9 @@ pub fn State.refresh(mut s: State) {
     if s.page == .Logs { s.fetch_logs() }
 }
 
-pub fn State.go(mut s: State, page: Page) {
+pub fn State.go(mut s: State, to: Page) {
+    // The other pages are about a server.
+    let page: Page = if s.servers.is_empty() { .Devices } else { to }
     // A page that goes away sends no blur; the terminal asks for focus again when it returns.
     if page != s.page { s.term_focused = false }
     s.page = page
@@ -536,12 +547,13 @@ pub fn State.go(mut s: State, page: Page) {
 
 fn State.run(mut s: State, key: str, label: str, cmd: str, timeout_s: u64) {
     let i = s.at
-    if s.servers[i].busy.contains(key) { return }
+    if i >= s.servers.len() || s.servers[i].busy.contains(key) { return }
     let _ = s.servers[i].busy.insert(key.clone())
     s.post(.Action { key: key.clone(), label: label.clone(), cmd: cmd.clone(), timeout_s })
 }
 
 pub fn State.unit_action(mut s: State, unit: str, verb: Verb) {
+    if s.servers.is_empty() { return }
     let .Ok(name) = safe_name(unit) else { return }
     let i = s.at
     let _ = s.servers[i].touched.insert(name.clone())
@@ -581,12 +593,6 @@ pub fn State.open_link(mut s: State, key: str) {
     if !url.is_empty() { s.post(.Open { url: move url }) }
 }
 
-pub fn State.open_servers(mut s: State) {
-    s.new_host = ""
-    s.form_error = .None
-    s.modal = .Some(.Servers)
-}
-
 pub fn State.open_add(mut s: State) {
     s.form = NewContainer {}
     s.form_error = .None
@@ -594,6 +600,7 @@ pub fn State.open_add(mut s: State) {
 }
 
 pub fn State.submit_add(mut s: State) {
+    if s.servers.is_empty() { return }
     match s.form.command() {
         .Ok(cmd) => {
             s.form_error = .None
@@ -610,6 +617,7 @@ pub fn State.submit_add(mut s: State) {
 pub fn State.do_power(mut s: State, p: Power) {
     s.modal = .None
     let i = s.at
+    if i >= s.servers.len() { return }
     s.servers[i].power = .Some(p)
     match p {
         .Reboot => s.run("power:Reboot", "Rebooting", "sudo -n systemctl reboot", 15)

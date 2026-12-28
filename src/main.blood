@@ -1,6 +1,7 @@
 /// Homelab: a small native dashboard for a server reached over SSH.
 ///
-/// Servers are added in the sidebar. `HOMELAB_HOST` stands in for the saved list for one run.
+/// The devices come from Tailscale, and the servers among them from the SSH config.
+/// `HOMELAB_HOST` picks the servers for one run.
 /// Stills: `homelab --headless-daemon --snap out.png --scene services [--light]` (sample data).
 /// Without `--scene`, `--page logs` takes the still from the live server after nine seconds.
 /// `ui`'s native host reads `--headless-daemon` itself and renders offscreen.
@@ -71,7 +72,11 @@ fn run(hosts: Vec<str>, home: str, kitty: bool, still: str, page: Page) -> u8 ne
     let keeps = still.is_empty()
     let (saved, trouble) = load_settings(dir, keeps)
     let s = State.new(if hosts.is_empty() { saved.servers.clone() } else { hosts.clone() })
-    if !hosts.is_empty() { s.kept_servers = .Some(saved.servers.clone()) }
+    if !hosts.is_empty() { 
+        s.kept_servers = .Some(saved.servers.clone())
+        s.kept_devices = saved.devices.clone()
+    }
+    s.recall(saved.devices)
     s.limits = saved.limits.clone()
     s.snoozes = saved.snoozes.clone()
     s.kitty = kitty
@@ -83,7 +88,8 @@ fn run(hosts: Vec<str>, home: str, kitty: bool, still: str, page: Page) -> u8 ne
     let begun = s.now
     let warned = false
     let day = s.wall / 86400
-    let backends: Vec<Backend> = []
+    let backends: Vec<Backend> = [Backend { id: THIS_MAC, host: "" }]
+    let mac_due: u64 = 0
     let sessions = Vec.new_linear<Session>()
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
@@ -122,6 +128,13 @@ fn run(hosts: Vec<str>, home: str, kitty: bool, still: str, page: Page) -> u8 ne
             }
         }
         if s.quit { break }
+        if s.now >= mac_due {
+            mac_due = s.now + 3 * SECOND
+            let buf: [u8; 1024] = [0; 1024]
+            let n = HlSys.mac_stats(mut buf[0..1024])
+            s.on_mac(std.text.from_utf8_lossy(buf[0..n]))
+            changed = true
+        }
         if s.want_theme {
             s.want_theme = false
             s.dark = HlSys.dark() == 1
@@ -183,7 +196,7 @@ fn run(hosts: Vec<str>, home: str, kitty: bool, still: str, page: Page) -> u8 ne
         }
 
         // Servers taken off the list. Nothing starts between here and the end of the turn.
-        for b in 0..backends.len() { if s.index_of(backends[b].id).is_none() && !backends[b].retired { backends[b].retire() } }
+        for b in 0..backends.len() { if backends[b].id != THIS_MAC && s.index_of(backends[b].id).is_none() && !backends[b].retired { backends[b].retire() } }
         for x in 0..sessions.len() { if s.index_of(sessions[x].id).is_none() { sessions[x].stop() } }
 
         // The app may run for weeks: old lines leave the files once a day, not only at launch.
@@ -284,7 +297,7 @@ pub fn main() -> u8 {
         let args: Vec<str> = std.os.args()
         let path = ""
         let scene = ""
-        let page: Page = .Overview
+        let page: Page = .Devices
         let light = false
         let offscreen = false
         for i in 0..args.len() {

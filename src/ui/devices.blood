@@ -1,0 +1,236 @@
+/// The Devices page: a card per device of the private network, and the traffic with each of them.
+namespace homelab
+
+const SIDE_W: f32 = 268.0
+const CARD_H: f32 = 332.0
+/// For a row of devices that report little, such as a phone.
+const CARD_SHORT_H: f32 = 252.0
+const ART_H: f32 = 84.0
+
+fn devices_page(mut v: ui.View<Msg>, s: State, k: Look) {
+    let w = s.content_w()
+    // In a narrow window the traffic goes under the cards.
+    let beside = w >= 760.0
+    let area = if beside { w - SIDE_W - 12.0 } else { w }
+    let cols = std.num.max<u64>((area / 250.0).to_u64(), 1)
+    // Three and one looks like a mistake; two and two doesn't.
+    if cols == 3 && s.devices.len() == 4 { cols = 2 }
+    let each = (area - 12.0 * (cols - 1).to_f32()) / cols.to_f32()
+    v.col("devices", ui.Box { gap: 12.0, ..page_box() }) { mut v =>
+        if s.tail_error is .Some(why) { callout(mut v, "off", k, .Warn, why, if s.devices.is_empty() { "Homelab shows the devices of your tailnet." } else { "These are the last known devices. Servers that still answer over SSH stay up to date." }) }
+        if s.devices.is_empty() {
+            if s.tail_error.is_none() { empty(mut v, "wait", k, "Looking for your devices…", "") }
+            return
+        }
+        device_grid(mut v, s, k, area, cols, each, beside)
+    }
+}
+
+fn device_grid(mut v: ui.View<Msg>, s: State, k: Look, area: f32, cols: u64, each: f32, beside: bool) {
+    v.row("all", ui.Box { gap: 12.0 }) { mut v =>
+        v.col("main", ui.Box { w: .Fixed { pt: area }, gap: 12.0 }) { mut v =>
+            for r in 0..(s.devices.len() + cols - 1) / cols {
+                let h = CARD_SHORT_H
+                for i in r * cols..std.num.min<u64>((r + 1) * cols, s.devices.len()) { if s.has_readings(s.devices[i]) { h = CARD_H } }
+                v.row("row-$r", ui.Box { gap: 12.0 }) { mut v =>
+                    for i in r * cols..std.num.min<u64>((r + 1) * cols, s.devices.len()) { device_card(mut v, s, k, i, each, h) }
+                }
+            }
+            if !beside { traffic_card(mut v, s, k, area) }
+        }
+        if beside { traffic_card(mut v, s, k, SIDE_W) }
+    }
+}
+
+fn Reach.tone(r: Reach) -> Tone {
+    match r {
+        .Offline => .Idle
+        .Unknown => .Idle
+        .ThisMac | .Direct | .Relay | .Online => .Good
+    }
+}
+
+fn device_card(mut v: ui.View<Msg>, s: State, k: Look, i: u64, w: f32, h: f32) {
+    let d = s.devices[i]
+    let at = s.server_of(d)
+    let name = s.device_name(d)
+    v.stack("device-$i", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        let id = v.scope_id().child("hit")
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0), bg: .Some(ink(k.panel)), hover_bg: .Some(ink(k.hover)), border_w: 1.0, border: .Some(ink(k.border)), radius: 8.0, focus_for: id
+        })
+        let flat = v.style(ui.Style { bg: .Some(ink(k.panel)), border_w: 1.0, border: .Some(ink(k.border)), radius: 8.0 })
+        // Only a server has pages to open.
+        if at is .Some(n) { v.button_box("hit", "Open $name", .Fill, .Fill, st, .SelectServer(s.servers[n].id)) } else { v.rect("hit", ui.Box { style: flat, h: .Fill }) }
+        v.col("words", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
+            let inner = w - 32.0
+            v.row("reach", mid(7.0)) { mut v =>
+                dot(mut v, "dot", k, d.reach.tone())
+                fill_line(mut v, "word", d.reach.word(), 12.0, ui.FACE_REGULAR, k.muted)
+                if at.is_some() { icon(mut v, "more", "chevron.right", 12.0, k.faint) }
+            }
+            device_art(mut v, k, s.device_kind(d), d.reach == .Offline)
+            v.col("who", ui.Box { gap: 2.0 }) { mut v =>
+                fill_line(mut v, "name", name, 16.0, ui.FACE_MEDIUM, k.text)
+                fill_line(mut v, "about", s.device_about(d), 12.0, ui.FACE_REGULAR, k.muted)
+            }
+            rule(mut v, "rule", k)
+            if d.reach == .Offline {
+                kv(mut v, "seen", k, "Last seen", if d.seen > 0 { fmt_ago(monus(s.wall.to_u64(), d.seen.to_u64())) } else { "unknown" }, .None)
+            } else if at is .Some(n) {
+                // Old readings must not pass for current ones.
+                if s.servers[n].online == .Some(false) || s.servers[n].power.is_some() {
+                    kv(mut v, "status", k, "Over SSH", s.servers[n].status_text(), .Some(s.servers[n].tone()))
+                } else {
+                    readings(mut v, k, s.servers[n].metrics, inner)
+                }
+                let count = s.servers[n].alerts.len()
+                let tone: Tone = match s.servers[n].worst_alert() {
+                    .None => .Good
+                    .Some(sev) => if sev == .Critical { .Bad } else { .Warn }
+                }
+                kv(mut v, "alerts", k, "Alerts", if count == 0 { "none" } else { "$count" }, .Some(tone))
+            } else if d.this_mac {
+                readings(mut v, k, s.mac, inner)
+                if s.battery is .Some(b) { kv(mut v, "battery", k, "Battery", b, .None) }
+            } else if d.reach == .Unknown {
+                muted(mut v, "none", "No reading", k)
+            } else {
+                let half = (inner - 12.0) / 2.0
+                v.row("sparks", ui.Box { gap: 12.0 }) { mut v =>
+                    spark(mut v, "down", k, "Down", fmt_rate(last_of(d.down) ?? 0.0), k.blue, d.down, 0.0, half)
+                    spark(mut v, "up", k, "Up", fmt_rate(last_of(d.up) ?? 0.0), k.good, d.up, 0.0, half)
+                }
+            }
+        }
+        v.decorative()
+    }
+}
+
+fn readings(mut v: ui.View<Msg>, k: Look, m: Metrics, w: f32) {
+    let half = (w - 12.0) / 2.0
+    v.row("sparks", ui.Box { gap: 12.0 }) { mut v =>
+        spark(mut v, "cpu", k, "CPU", percent(m.cpu_now()), k.good, m.cpu, 100.0, half)
+        spark(mut v, "mem", k, "Memory", percent(m.mem_now()), k.blue, m.mem, 100.0, half)
+    }
+    if m.last is .Some(x) {
+        kv(mut v, "storage", k, "Storage", "${fmt_bytes(x.free_bytes())} free", .None)
+        kv(mut v, "uptime", k, "Uptime", fmt_uptime(x.uptime_s), .None)
+    }
+}
+
+fn percent(x: Option<f32>) -> str { if x is .Some(p) { "${fixed(p, 0)}%" } else { "—" } }
+
+/// A named value over its recent curve. `top` is the top of the scale, 0 for the highest point.
+fn spark(mut v: ui.View<Msg>, key: str, k: Look, name: str, value: str, color: u32, points: Vec<f32>, top: f32, w: f32) {
+    v.col(key, ui.Box { w: .Fixed { pt: w }, gap: 4.0 }) { mut v =>
+        v.row("head", mid(4.0)) { mut v =>
+            fill_line(mut v, "name", name, 12.0, ui.FACE_REGULAR, k.muted)
+            line(mut v, "value", value, 12.0, ui.FACE_MEDIUM, k.text)
+        }
+        curves(mut v, "curve", [Series { name: "", color, points: points.clone() }], top, w, 28.0)
+    }
+}
+
+fn curves(mut v: ui.View<Msg>, key: str, all: Vec<Series>, top: f32, w: f32, h: f32) {
+    let peak = std.num.max<f32>(top, 1.0)
+    if top <= 0.0 { for one in all { for p in one.points { peak = std.num.max<f32>(peak, p) } } }
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        for l in 0..all.len() {
+            v.canvas_static("line-$l", ui.Size { w, h }) { mut c =>
+                let one = all[l]
+                let n = one.points.len()
+                let st = ui.canvas.StrokeStyle { width: 1.5, ink: ink(one.color) }
+                let prev = ui.canvas.Pt.new(0.0, 0.0)
+                for i in 0..n {
+                    let t = clamp_f32(one.points[i] / peak, 0.0, 1.0)
+                    let p = ui.canvas.Pt.new(w * i.to_f32() / std.num.max<u64>(n - 1, 1).to_f32(), 1.0 + (h - 2.0) * (1.0 - t))
+                    if i > 0 { c.line(prev, p, st) }
+                    prev = p
+                }
+            }
+        }
+    }
+}
+
+fn traffic_card(mut v: ui.View<Msg>, s: State, k: Look, w: f32) {
+    let on: u64 = 0
+    for d in s.devices { if d.reach.is_up() { on += 1 } }
+    v.col("traffic", card_box(mut v, k, .Fixed { pt: w }, 16.0, 12.0)) { mut v =>
+        v.row("head", mid(8.0)) { mut v =>
+            fill_line(mut v, "title", "Tailscale", 14.0, ui.FACE_MEDIUM, k.text)
+            muted(mut v, "count", if s.tail_error.is_some() { "no reading" } else { "$on of ${s.devices.len()} online" }, k)
+        }
+        for i in 0..s.devices.len() {
+            let d = s.devices[i]
+            if d.this_mac { continue }
+            rule(mut v, "rule-$i", k)
+            v.col("peer-$i", ui.Box { gap: 6.0 }) { mut v =>
+                v.row("who", mid(7.0)) { mut v =>
+                    dot(mut v, "dot", k, d.reach.tone())
+                    fill_line(mut v, "name", s.device_name(d), 13.0, ui.FACE_MEDIUM, k.text)
+                    muted(mut v, "reach", d.reach.word(), k)
+                }
+                if !d.reach.is_up() { return }
+                kv(mut v, "down", k, "Received", fmt_bytes(d.received.to_f64()), .None)
+                kv(mut v, "up", k, "Sent", fmt_bytes(d.sent.to_f64()), .None)
+                curves(mut v, "curve", [Series { name: "", color: k.blue, points: d.down.clone() }, Series { name: "", color: k.good, points: d.up.clone() }], 0.0, w - 32.0, 36.0)
+            }
+        }
+        rule(mut v, "rule-end", k)
+        para(mut v, "note", "Between this Mac and each device, as Tailscale counts it.", 12.0, ui.FACE_REGULAR, k.muted)
+    }
+}
+
+// ---------------------------------------------------------------- pictures
+
+/// One rectangle of a picture: `x` is its middle, from the middle of the card.
+fn slab(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, radius: f32, fill: u32, edge: u32) {
+    let _ = v.paint_rect(.{ at: ui.Rect.new(x, y, w, h), pin_x: .Center, fill: ink(fill), radius, border_w: 1.0, border_color: ink(edge) })
+}
+
+/// Drawn from rectangles, so there are no image files to ship. Same colours in both themes: they are objects.
+fn device_art(mut v: ui.View<Msg>, k: Look, kind: DeviceKind, off: bool) {
+    let st = v.style(ui.Style { opacity: if off { 0.4 } else { 1.0 } })
+    v.stack("art", ui.Box { style: st, h: .Fixed { pt: ART_H } }) { mut v =>
+        match kind {
+            .Laptop => {
+                slab(mut v, 0.0, 4.0, 112.0, 70.0, 6.0, 0x17181b, 0x6d7078)
+                slab(mut v, 0.0, 9.0, 102.0, 60.0, 2.0, 0x274b7a, 0x274b7a)
+                slab(mut v, 0.0, 39.0, 102.0, 30.0, 2.0, 0x356aa8, 0x356aa8)
+                slab(mut v, 0.0, 54.0, 102.0, 15.0, 2.0, 0x4d8bcf, 0x4d8bcf)
+                slab(mut v, 0.0, 4.0, 14.0, 6.0, 2.0, 0x17181b, 0x17181b)
+                slab(mut v, 0.0, 73.0, 142.0, 7.0, 3.0, 0xb4b7bd, 0xd3d5d9)
+                slab(mut v, 0.0, 73.0, 24.0, 3.0, 1.5, 0x8a8d94, 0x8a8d94)
+            }
+            .MiniPc => {
+                slab(mut v, 0.0, 22.0, 116.0, 52.0, 9.0, 0x33353a, 0x6d7078)
+                slab(mut v, 0.0, 22.0, 116.0, 12.0, 6.0, 0x484b52, 0x6d7078)
+                for i in 0..2 { slab(mut v, -36.0 + i.to_f32() * 19.0, 49.0, 14.0, 7.0, 1.0, 0x3d7fd0, 0x111214) }
+                slab(mut v, 5.0, 49.0, 10.0, 6.0, 3.0, 0x111214, 0x6d7078)
+                slab(mut v, 22.0, 49.0, 6.0, 6.0, 3.0, 0x111214, 0x6d7078)
+                slab(mut v, 42.0, 47.0, 10.0, 10.0, 5.0, 0x26282c, 0x8a8d94)
+                slab(mut v, 42.0, 50.5, 3.0, 3.0, 1.5, if off { 0x6d7078 } else { 0x5dc879 }, 0x26282c)
+                for x in [-40.0f32, 40.0] { slab(mut v, x, 74.0, 16.0, 4.0, 2.0, 0x111214, 0x111214) }
+            }
+            .Board => {
+                slab(mut v, 0.0, 6.0, 118.0, 72.0, 5.0, 0x1f6b45, 0x3b9468)
+                for i in 0..14 { slab(mut v, -48.0 + i.to_f32() * 5.0, 10.0, 3.0, 6.0, 1.0, 0xc9a64a, 0x8a6f28) }
+                slab(mut v, -18.0, 30.0, 24.0, 24.0, 2.0, 0xa9adb4, 0xd3d5d9)
+                slab(mut v, 12.0, 32.0, 16.0, 20.0, 1.0, 0x17181b, 0x33353a)
+                slab(mut v, 50.0, 12.0, 24.0, 17.0, 1.0, 0xb4b7bd, 0x6d7078)
+                slab(mut v, 50.0, 33.0, 24.0, 17.0, 1.0, 0xb4b7bd, 0x6d7078)
+                slab(mut v, 49.0, 54.0, 26.0, 19.0, 1.0, 0xd3d5d9, 0x6d7078)
+                for x in [-44.0f32, -24.0, -8.0] { slab(mut v, x, 71.0, 12.0, 9.0, 2.0, 0x8a8d94, 0xb4b7bd) }
+            }
+            .Phone => {
+                slab(mut v, 0.0, 0.0, 43.0, 84.0, 9.0, 0x17181b, 0x8a8d94)
+                slab(mut v, 0.0, 3.0, 37.0, 78.0, 6.0, 0x3b3170, 0x3b3170)
+                slab(mut v, 0.0, 34.0, 37.0, 47.0, 6.0, 0x5a4699, 0x5a4699)
+                slab(mut v, 0.0, 58.0, 37.0, 23.0, 6.0, 0x8265bd, 0x8265bd)
+                slab(mut v, 0.0, 3.0, 17.0, 5.0, 2.5, 0x17181b, 0x17181b)
+                slab(mut v, 0.0, 76.0, 14.0, 2.0, 1.0, 0xf1f2f3, 0xf1f2f3)
+            }
+        }
+    }
+}

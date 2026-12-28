@@ -13,10 +13,6 @@ pub enum Msg {
     FocusTerm
     Hover(Option<(u64, u64)>)
     SelectServer(u64)
-    OpenServers
-    NewHost(str)
-    AddServer
-    RemoveServer(u64)
     SetRange(Range)
     ProcsByMem(bool)
 
@@ -90,13 +86,6 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .FocusTerm => cmds.focus(term_id())
         .Hover(h) => s.hover = h
         .SelectServer(id) => s.select(id)
-        .OpenServers => {
-            s.open_servers()
-            cmds.focus(ui.key("root").child("dialog").child("center").child("middle").child("panel").child("new-host"))
-        }
-        .NewHost(text) => s.new_host = move text
-        .AddServer => s.add_server()
-        .RemoveServer(id) => s.remove_server(id)
         .SetRange(to) => {
             s.range = to
             s.hover = .None
@@ -201,6 +190,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 
 fn shortcuts(mut v: ui.View<Msg>) {
     let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: '0' }, cmd, .Go(.Devices))
     for i in 0..PAGES.len() { v.key(.Char { ch: '1' + i.to_u32() }, cmd, .Go(PAGES[i])) }
     v.key(.Char { ch: 'r' }, cmd, .Refresh)
     v.key(.Char { ch: 't' }, cmd, .Go(.Terminal))
@@ -213,6 +203,7 @@ fn page(mut v: ui.View<Msg>, s: State, k: Look) {
     match s.page {
         .Logs => logs_page(mut v, s, k)
         .Terminal => terminal_page(mut v, s, k)
+        .Devices => scroll_page(mut v, 5) { mut v => devices_page(mut v, s, k) }
         .Overview => scroll_page(mut v, 0) { mut v => overview_page(mut v, s, k) }
         .Services => scroll_page(mut v, 1) { mut v => services_page(mut v, s, k) }
         .Alerts => scroll_page(mut v, 3) { mut v => alerts_page(mut v, s, k) }
@@ -243,9 +234,11 @@ fn sidebar(mut v: ui.View<Msg>, s: State, k: Look) {
             // The traffic lights sit at the left of this strip.
             v.row("top", ui.Box { h: .Fixed { pt: 56.0 }, align: .Center, pad: ui.Insets { left: 74.0, top: 8.0 } }) { mut v =>
                 icon_button(mut v, "fold", k, "sidebar.left", "Sidebar (⇧⌘B)", true, .ToggleSidebar)
-                icon_button(mut v, "servers", k, "server.rack", "Servers", true, .OpenServers)
             }
+            nav_row(mut v, s, k, .Devices, "laptopcomputer.and.iphone", "")
+            v.spacer("over", .Fill, .Fixed { pt: 10.0 })
             for i in 0..s.servers.len() { server_row(mut v, s, k, i) }
+            if s.servers.is_empty() { return }
             v.spacer("under", .Fill, .Fixed { pt: 10.0 })
             let running = if s.here().running_count() is .Some(n) { "$n" } else { "" }
             let count = s.alert_count()
@@ -274,11 +267,12 @@ fn sidebar(mut v: ui.View<Msg>, s: State, k: Look) {
 fn server_row(mut v: ui.View<Msg>, s: State, k: Look, at: u64) {
     let one = s.servers[at]
     let name = s.label(at)
-    let on = one.id == s.here().id && s.servers.len() > 1
+    let away = s.page == .Devices
+    let on = one.id == s.here().id && s.servers.len() > 1 && !away
     v.stack("server-${one.id}", ui.Box { h: .Fixed { pt: 46.0 } }) { mut v =>
         let id = v.scope_id().child("hit")
         let st = v.style(ui.Style {
-            font: ui.Font.sized(0.0, 0), bg: .Some(ink(if on { k.nav } else { k.bg })), hover_bg: .Some(ink(if s.servers.len() > 1 { k.nav } else { k.bg })), radius: 6.0, focus_for: id
+            font: ui.Font.sized(0.0, 0), bg: .Some(ink(if on { k.nav } else { k.bg })), hover_bg: .Some(ink(if s.servers.len() > 1 || away { k.nav } else { k.bg })), radius: 6.0, focus_for: id
         })
         v.button_box("hit", "$name, ${one.status_text()}", .Fill, .Fill, st, .SelectServer(one.id))
         v.col("words", ui.Box { h: .Fill, gap: 3.0, justify: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
@@ -320,6 +314,8 @@ fn toolbar(mut v: ui.View<Msg>, s: State, k: Look) {
             }
             gap_x(mut v, "gap")
             icon_button(mut v, "refresh", k, "arrow.clockwise", "Refresh (⌘R)", true, .Refresh)
+            // These act on one server, and Devices shows them all.
+            if s.page == .Devices { return }
             icon_button(mut v, "terminal", k, "terminal", "Terminal (⌘T)", true, .Go(.Terminal))
             button(mut v, "power", k, .Ghost, "power", "Power", s.is_online() && s.here().power.is_none(), .Ask(.Power))
         }

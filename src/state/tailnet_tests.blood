@@ -1,0 +1,174 @@
+/// Reading the private network, and making the servers follow it.
+namespace homelab
+
+const NET: str = r#"{"BackendState":"Running","Self":{"ID":"me","HostName":"My Mac","DNSName":"my-mac.tail1.ts.net.","OS":"macOS","TailscaleIPs":["100.64.0.1"],"Online":true},
+"Peer":{
+"a":{"ID":"box","HostName":"box","DNSName":"Media.tail1.ts.net.","OS":"linux","TailscaleIPs":["100.64.0.2","fd7a::2"],"CurAddr":"192.0.2.5:41641","Relay":"par","RxBytes":1000,"TxBytes":200,"Online":true,"Active":true,"LastSeen":"0001-01-01T00:00:00Z"},
+"b":{"ID":"phone","HostName":"localhost","DNSName":"iphone.tail1.ts.net.","OS":"iOS","TailscaleIPs":["100.64.0.3"],"CurAddr":"","Relay":"par","RxBytes":0,"TxBytes":0,"Online":true,"Active":false},
+"c":{"ID":"pi","HostName":"pi","DNSName":"pi.tail1.ts.net.","OS":"linux","TailscaleIPs":["100.64.0.4"],"Online":false,"LastSeen":"2026-12-25T18:02:29.1Z"},
+"d":{"ID":"far","HostName":"far","DNSName":"far.tail1.ts.net.","OS":"windows","CurAddr":"","Relay":"par","Online":true,"Active":true},
+"e":{"ID":"vpn","HostName":"se-1","DNSName":"se-1.mullvad.ts.net.","OS":"linux","Online":true}}}"#
+
+const HOSTS: str = "github.com github.com\nmedia-box 100.64.0.2\nother 100.64.0.2\nmac 100.64.0.1\n-oProxyCommand=x 100.64.0.4\n"
+
+priv fn tailed(net: str, hosts: str) -> State {
+    let s = State.new([])
+    s.now = 100 * SECOND
+    s.on_tailnet(parse_tailnet(net))
+    s.on_ssh_hosts(parse_ssh_hosts(hosts))
+    s
+}
+
+priv fn find(s: State, id: str) -> Device {
+    for d in s.devices { if d.id == id { return d.clone() } }
+    Device { id: "missing", name: "", os: "" }
+}
+
+test "devices are read with their name, path and last sign of life" {
+    let s = tailed(NET, "")
+    assert s.devices.len() == 5 && s.devices[0].this_mac && s.devices[0].name == "My Mac"
+    assert find(s, "box").name == "media" && find(s, "box").reach == .Direct && find(s, "box").seen == 0
+    assert find(s, "phone").name == "iphone" && find(s, "phone").reach == .Online && s.device_kind(find(s, "phone")) == .Phone
+    assert find(s, "far").reach == .Relay
+    assert find(s, "pi").reach == .Offline && find(s, "pi").seen == 1798221749
+    // Offline comes last.
+    assert s.devices[4].id == "pi" && s.servers.is_empty() && s.want_save
+}
+
+test "a Linux device with an SSH entry is a server; the others aren't" {
+    let s = tailed(NET, HOSTS)
+    assert s.servers.len() == 1 && s.servers[0].host == "media-box"
+    assert find(s, "box").server == .Some(s.servers[0].id)
+    assert find(s, "me").server.is_none() && find(s, "pi").server.is_none()
+    // The MagicDNS name works as well as the address.
+    assert tailed(NET, "x media.tail1.ts.net\ny pi\n").servers.len() == 2
+}
+
+test "a server that is already watched keeps its place and its host" {
+    let s = State.new(["other"])
+    s.now = SECOND
+    s.on_ssh_hosts(parse_ssh_hosts(HOSTS))
+    assert s.servers.len() == 1
+    s.on_tailnet(parse_tailnet(NET))
+    assert s.servers.len() == 1 && s.servers[0].host == "other" && s.servers[0].id == 1
+}
+
+test "a server leaves with its device or its SSH entry, never because the network is unreadable" {
+    let s = tailed(NET, HOSTS)
+    s.go(.Overview)
+    assert s.page == .Overview
+    s.on_tailnet(parse_tailnet(r#"{"BackendState":"Stopped","Self":{"HostName":"My Mac"},"Peer":null}"#))
+    assert s.servers.len() == 1 && s.devices.len() == 5 && s.tail_error == .Some("Tailscale is off.")
+    assert find(s, "box").reach == .Unknown && find(s, "me").reach == .ThisMac
+    s.on_ssh_hosts([])
+    assert s.servers.len() == 1
+    s.on_tailnet(parse_tailnet(NET))
+    assert s.servers.is_empty() && s.page == .Devices && s.tail_error.is_none()
+}
+
+test "one failed reading changes nothing, two do" {
+    let s = tailed(NET, HOSTS)
+    for bad in ["", "[]", "{}", "{\"BackendState\":\"Running\"}"] { assert parse_tailnet(bad).is_err() }
+    s.on_tailnet(.Err("timed out after 10s"))
+    assert s.tail_error.is_none() && find(s, "box").reach == .Direct
+    s.on_tailnet(.Err("timed out after 10s"))
+    assert s.tail_error.is_some() && find(s, "box").reach == .Unknown && s.servers.len() == 1
+}
+
+test "rates come from two readings, and a restarted counter gives none" {
+    let s = tailed(NET, HOSTS)
+    assert find(s, "box").down.is_empty()
+    s.now += 10 * SECOND
+    s.on_tailnet(parse_tailnet(NET.replace("\"RxBytes\":1000", "\"RxBytes\":6000")))
+    assert find(s, "box").down[0] == 500.0 && find(s, "box").up[0] == 0.0
+    s.now += 10 * SECOND
+    s.on_tailnet(parse_tailnet(NET.replace("\"RxBytes\":1000", "\"RxBytes\":10")))
+    assert find(s, "box").down[1] == 0.0
+}
+
+test "a new run remembers the devices and which is a server" {
+    let s = tailed(NET, HOSTS)
+    let kept = s.settings()
+    let t = State.new(kept.servers)
+    t.recall(kept.devices)
+    t.on_tailnet(.Err("no"))
+    assert t.devices.len() == 5 && t.tail_error.is_some()
+    assert t.server_of(find(t, "box")) == .Some(0) && find(t, "phone").reach == .Unknown && t.devices[0].reach == .ThisMac
+    assert t.known() == s.known()
+}
+
+test "HOMELAB_HOST keeps its own servers" {
+    let s = State.new(["media-box", "elsewhere"])
+    s.kept_servers = .Some([])
+    s.now = SECOND
+    s.on_ssh_hosts(parse_ssh_hosts(HOSTS))
+    s.on_tailnet(parse_tailnet(NET))
+    assert s.servers.len() == 2 && find(s, "box").server == .Some(1)
+}
+
+test "this Mac's readings" {
+    provide { HlSys } {
+        let buf: [u8; 1024] = [0; 1024]
+        let n = HlSys.mac_stats(mut buf[0..1024])
+        let s = State.new([])
+        s.on_mac(std.text.from_utf8_lossy(buf[0..n]))
+        let .Some(m) = s.mac.last else { fail std.NotFound {} }
+        assert m.mem_total_kb > m.mem_avail_kb && m.mem_avail_kb > 0 && m.uptime_s > 0.0
+        assert m.disks.len() == 1 && m.free_bytes() > 0.0 && m.os.starts_with("macOS ")
+        s.on_mac("battery=80%, charging\n")
+        assert s.battery == .Some("80%, charging")
+        s.on_mac("")
+        assert s.battery.is_none()
+    }
+}
+
+test "a terminal whose server leaves doesn't move to another server" {
+    let s = tailed(NET, "a 100.64.0.2\nb 100.64.0.4\n")
+    assert s.servers.len() == 2
+    s.go(.Terminal)
+    s.term_focused = true
+    let gone = s.here().id
+    s.remove_server(gone)
+    assert s.servers.len() == 1 && s.page == .Devices && !s.term_focused
+}
+
+test "a HOMELAB_HOST run saves the devices as they were" {
+    let s = tailed(NET, HOSTS)
+    let kept = s.settings()
+    let t = State.new(["elsewhere"])
+    t.kept_servers = .Some(kept.servers.clone())
+    t.kept_devices = kept.devices.clone()
+    t.now = SECOND
+    t.on_ssh_hosts(parse_ssh_hosts(HOSTS))
+    t.on_tailnet(parse_tailnet(NET))
+    assert t.settings().devices == kept.devices && t.settings().servers.len() == 1
+}
+
+priv fn ssh_hosts(home: str) -> (bool, str) needs { std.sys.Process } {
+    let c = std.sys.command("sh")
+    // `ssh` itself ignores HOME, so a stand-in answers.
+    c.args = ["-c", "HOME=${sh_quote(home)}; PATH=\"$$HOME:$$PATH\"; $SSH_HOSTS_SCRIPT"]
+    let out = (try std.sys.Process.run_status(c)).ok()
+    if out is .Some(o) { (o.status == .Code(0), o.stdout.clone()) } else { (false, "") }
+}
+
+test "the SSH config: includes are followed, and a mistake isn't an empty list" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.FsSys, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("homelab")?
+        let home = tmp.path().clone()
+        // No SSH config at all: no servers, and that is certain.
+        assert ssh_hosts(home) == (true, "")
+        assert (try std.sys.Fs.make_dir_all("$home/.ssh/more")).is_ok()
+        assert (try std.sys.write_text("$home/ssh", "#!/bin/sh\n[ -e \"$$HOME/bad\" ] && exit 255\necho user me\necho hostname at-$$3\n")).is_ok()
+        let c = std.sys.command("chmod")
+        c.args = ["+x", "$home/ssh"]
+        let _ = try std.sys.Process.run_status(c)
+        assert (try std.sys.write_text("$home/.ssh/config", "Include missing/*\nInclude more/*\nHost one *.lan\n")).is_ok()
+        assert (try std.sys.write_text("$home/.ssh/more/a", "Host two\ninclude ~/.ssh/deep\n")).is_ok()
+        assert (try std.sys.write_text("$home/.ssh/deep", "Host three\nInclude config\n")).is_ok()
+        assert ssh_hosts(home) == (true, "one at-one\nthree at-three\ntwo at-two\n")
+        assert (try std.sys.write_text("$home/bad", "")).is_ok()
+        assert !ssh_hosts(home).0
+        std.r#test.TempDir.close(move tmp)?
+    }
+}

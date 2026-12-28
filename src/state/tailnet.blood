@@ -1,0 +1,114 @@
+/// Reads the private network. Only this file knows Tailscale; the rest of the app sees `Tailnet`,
+/// so another tool could stand in for it here.
+namespace homelab
+
+/// Runs on this Mac. An app opened from the Finder has a short PATH, hence the list of places.
+/// `TAILSCALE_BE_CLI` keeps the app's own binary from opening its window.
+pub const TAILNET_SCRIPT: str = r#"
+for t in /Applications/Tailscale.app/Contents/MacOS/Tailscale /opt/homebrew/bin/tailscale /usr/local/bin/tailscale /run/current-system/sw/bin/tailscale; do
+  [ -x "$t" ] && TAILSCALE_BE_CLI=1 exec "$t" status --json
+done
+echo "Tailscale isn't installed on this Mac." >&2
+exit 1
+"#
+
+/// Runs on this Mac: `alias address` for each host named in the SSH config and the files it includes.
+/// It fails when the config can't be read or has a mistake: an empty answer would mean "no servers".
+pub const SSH_HOSTS_SCRIPT: str = r#"
+cd "$HOME/.ssh" 2>/dev/null && [ -e config ] || exit 0
+[ -r config ] || { echo "can't read ~/.ssh/config" >&2; exit 1; }
+scan() {
+  [ -f "$1" ] && [ -r "$1" ] && [ "$2" -lt 16 ] || return 0
+  awk 'tolower($1)=="host"{for(i=2;i<=NF;i++)if($i!~/[*?!"]/)print $i}' "$1"
+  for f in $(awk 'tolower($1)=="include"{for(i=2;i<=NF;i++)print $i}' "$1" | sed "s|^~|$HOME|"); do scan "$f" $(($2 + 1)); done
+}
+scan config 0 | sort -u | while read -r h; do
+  o=$(ssh -G -- "$h" </dev/null) || exit 1
+  printf '%s\n' "$o" | awk -v h="$h" '$1=="hostname"{print h" "$2}'
+done || exit 1
+"#
+
+pub struct Peer {
+    id: str
+    name: str
+    /// As Tailscale writes it: `linux`, `macOS`, `iOS`…
+    os: str
+    reach: Reach
+    /// Every name and address it answers to, in lower case.
+    names: Vec<str> = []
+    /// Unix time, 0 when unknown.
+    seen: i64 = 0
+    received: u64 = 0
+    sent: u64 = 0
+}
+
+pub struct Tailnet {
+    /// This Mac first.
+    peers: Vec<Peer> = []
+    /// Why there is nothing to show, such as Tailscale being off.
+    trouble: Option<str> = .None
+}
+
+pub struct SshHost { alias: str, address: str }
+
+fn json_u64(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(x) { x.as_u64() ?? 0 } else { 0 } }
+
+fn json_true(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false } }
+
+fn parse_peer(v: std.json.Value, this_mac: bool) -> Option<Peer> {
+    let dns = strip_suffix(json_text(v, "DNSName"), ".").lower()
+    // Mullvad's exit nodes, and people a device was shared with, aren't devices of this network.
+    if dns.ends_with(".mullvad.ts.net") || json_true(v, "ShareeNode") { return .None }
+    let short = if cut(dns, ".") is .Some(p) { p.0.clone() } else { dns.clone() }
+    let host = json_text(v, "HostName")
+    // Phones report `localhost`, and a device renamed in Tailscale keeps its old host name.
+    let name = if this_mac || short.is_empty() { host.clone() } else { short.clone() }
+    if name.is_empty() { return .None }
+    let names: Vec<str> = []
+    if !dns.is_empty() { names.push(dns.clone()) }
+    if !short.is_empty() { names.push(move short) }
+    if v.get_view("TailscaleIPs") is .Some(ips) {
+        for i in 0..ips.len() { if ips.at_view(i) is .Some(x) && x.as_str() is .Some(ip) { names.push(ip.lower()) } }
+    }
+    let reach: Reach = if this_mac { .ThisMac }
+        else if !json_true(v, "Online") { .Offline }
+        else if !json_text(v, "CurAddr").is_empty() { .Direct }
+        // Without traffic there is no path yet, and so nothing to say about it.
+        else if json_true(v, "Active") { .Relay }
+        else { .Online }
+    let at = (try std.time.parse_rfc3339(json_text(v, "LastSeen"))).ok()
+    let seen: i64 = if at is .Some(t) { t.ns / 1000000000 } else { 0 }
+    .Some(Peer {
+        id: json_text(v, "ID"), name, os: json_text(v, "OS"), reach, names
+        seen: if seen > 0 { seen } else { 0 }, received: json_u64(v, "RxBytes"), sent: json_u64(v, "TxBytes")
+    })
+}
+
+/// The answer of `tailscale status --json`.
+pub fn parse_tailnet(out: str) -> Result<Tailnet, str> {
+    let .Some(v) = (try std.json.Value.parse(out)).ok() else { return .Err("Tailscale gave an answer that makes no sense.") }
+    let state = json_text(v, "BackendState")
+    match state {
+        "Running" => {}
+        "" => return .Err("Tailscale gave an answer that makes no sense.")
+        "Stopped" => return .Ok(Tailnet { trouble: .Some("Tailscale is off.") })
+        "NeedsLogin" => return .Ok(Tailnet { trouble: .Some("Tailscale is logged out.") })
+        _ => return .Ok(Tailnet { trouble: .Some("Tailscale isn't ready ($state).") })
+    }
+    let peers: Vec<Peer> = []
+    if v.get_view("Self") is .Some(me) && parse_peer(me, true) is .Some(p) { peers.push(p.clone()) }
+    if peers.is_empty() { return .Err("Tailscale gave an answer that makes no sense.") }
+    if v.get_view("Peer") is .Some(all) && all is .Object { values, .. } {
+        for i in 0..values.len() { if parse_peer(values.get(i), false) is .Some(p) { peers.push(p.clone()) } }
+    }
+    .Ok(Tailnet { peers })
+}
+
+pub fn parse_ssh_hosts(out: str) -> Vec<SshHost> {
+    let all: Vec<SshHost> = []
+    for l in out.lines() {
+        let w = words(l)
+        if w.len() == 2 && safe_name(w[0]).is_ok() { all.push(SshHost { alias: w[0].clone(), address: strip_suffix(w[1], ".").lower() }) }
+    }
+    all
+}

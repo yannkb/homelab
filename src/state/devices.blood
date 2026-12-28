@@ -1,0 +1,209 @@
+/// The devices of the private network, and which of them are servers to watch over SSH.
+namespace homelab
+
+@derive(Copy, Eq)
+pub enum DeviceKind { Laptop, MiniPc, Board, Phone }
+
+/// How this Mac reaches a device. `Online` has no traffic, so no path yet; `Unknown` is from an
+/// earlier answer, while the network can't be read.
+@derive(Copy, Eq)
+pub enum Reach { ThisMac, Direct, Relay, Online, Offline, Unknown }
+
+pub fn Reach.word(r: Reach) -> str {
+    match r {
+        .ThisMac => "This Mac"
+        .Direct => "Direct"
+        .Relay => "Relay"
+        .Online => "Online"
+        .Offline => "Offline"
+        .Unknown => "Unknown"
+    }
+}
+
+pub fn Reach.is_up(r: Reach) -> bool { r != .Offline && r != .Unknown }
+
+pub struct Device {
+    id: str
+    name: str
+    os: str
+    this_mac: bool = false
+    reach: Reach = .Unknown
+    names: Vec<str> = []
+    /// The server it is, by id, when the SSH config has an entry for it.
+    server: Option<u64> = .None
+    seen: i64 = 0
+    /// Bytes between this Mac and the device as Tailscale counts them, and their rates.
+    received: u64 = 0
+    sent: u64 = 0
+    down: Vec<f32> = []
+    up: Vec<f32> = []
+}
+
+/// What is kept of a device between runs, to show while the network can't be read.
+@derive(std.Json, Eq)
+pub struct Known {
+    id: str
+    name: str
+    os: str
+    this_mac: bool
+    /// Its SSH host when it is a server, else empty.
+    host: str = ""
+}
+
+/// The devices of the last run, tied to the servers already in the list.
+pub fn State.recall(mut s: State, all: Vec<Known>) {
+    for x in all {
+        let d = Device { id: x.id.clone(), name: x.name.clone(), os: x.os.clone(), this_mac: x.this_mac, reach: if x.this_mac { .ThisMac } else { .Unknown } }
+        for v in s.servers { if v.host == x.host { d.server = .Some(v.id) } }
+        s.devices.push(d)
+    }
+}
+
+pub fn State.known(s: State) -> Vec<Known> {
+    let out: Vec<Known> = []
+    for d in s.devices {
+        let host = if s.server_of(d) is .Some(i) { s.servers[i].host.clone() } else { "" }
+        out.push(Known { id: d.id.clone(), name: d.name.clone(), os: d.os.clone(), this_mac: d.this_mac, host })
+    }
+    out
+}
+
+/// Where its server is in the list.
+pub fn State.server_of(s: State, d: Device) -> Option<u64> { if d.server is .Some(id) { s.index_of(id) } else { .None } }
+
+/// A server goes by the same name here as in the sidebar.
+pub fn State.device_name(s: State, d: Device) -> str { if s.server_of(d) is .Some(i) { s.label(i) } else { d.name.clone() } }
+
+/// Which picture to draw. A guess, and nothing else depends on it.
+pub fn State.device_kind(s: State, d: Device) -> DeviceKind {
+    let os = d.os.lower()
+    if os == "ios" || os == "android" { return .Phone }
+    if d.this_mac { return if s.battery.is_some() { .Laptop } else { .MiniPc } }
+    if os == "macos" { return .Laptop }
+    let model = if s.server_of(d) is .Some(i) && s.servers[i].metrics.last is .Some(m) { m.model.lower() } else { "" }
+    if model.contains("raspberry") || d.name.starts_with("raspberry") { .Board } else { .MiniPc }
+}
+
+pub fn State.device_about(s: State, d: Device) -> str {
+    let last: Option<Sample> = if d.this_mac { s.mac.last.clone() } else if s.server_of(d) is .Some(i) { s.servers[i].metrics.last.clone() } else { .None }
+    if last is .Some(m) {
+        if !m.model.is_empty() && !m.os.is_empty() { return "${m.model} · ${m.os}" }
+        if !m.os.is_empty() { return m.os.clone() }
+    }
+    if d.os == "linux" { "Linux" } else if d.os == "windows" { "Windows" } else if d.os == "android" { "Android" } else { d.os.clone() }
+}
+
+/// Whether its card shows CPU, memory and storage.
+pub fn State.has_readings(s: State, d: Device) -> bool { d.reach != .Offline && (d.this_mac || s.server_of(d).is_some()) }
+
+/// Free space on all disks together.
+pub fn Sample.free_bytes(m: Sample) -> f64 {
+    let n: f64 = 0.0
+    for d in m.disks { n += monus(d.size, d.used).to_f64() }
+    n
+}
+
+// ---------------------------------------------------------------- from the background
+
+/// Keeps the devices already known, but no longer claims to know how they are.
+fn State.lose_tailnet(mut s: State, why: str) {
+    s.tail_error = .Some(why.clone())
+    for i in 0..s.devices.len() { if !s.devices[i].this_mac { s.devices[i].reach = .Unknown } }
+}
+
+pub fn State.on_tailnet(mut s: State, move res: Result<Tailnet, str>) {
+    let net = match move res {
+        .Ok(n) => n
+        .Err(e) => {
+            // One late answer says little.
+            s.tail_failures += 1
+            if s.tail_failures >= OFFLINE_AFTER || s.tail_at == 0 { s.lose_tailnet(e) }
+            return
+        }
+    }
+    if net.trouble is .Some(why) {
+        s.lose_tailnet(why)
+        return
+    }
+    let before = s.known()
+    let dt = monus(s.now, s.tail_at).to_f64() / SECOND.to_f64()
+    let next: Vec<Device> = []
+    for p in net.peers {
+        let d = Device {
+            id: p.id.clone(), name: p.name.clone(), os: p.os.clone(), this_mac: p.reach == .ThisMac, reach: p.reach
+            names: p.names.clone(), seen: p.seen, received: p.received, sent: p.sent
+        }
+        for o in s.devices {
+            if o.id != p.id { continue }
+            d.server = o.server
+            d.down = o.down.clone()
+            d.up = o.up.clone()
+            if s.tail_at > 0 && dt > 0.0 {
+                push_hist(mut d.down, (monus(p.received, o.received).to_f64() / dt).to_f32())
+                push_hist(mut d.up, (monus(p.sent, o.sent).to_f64() / dt).to_f32())
+            }
+        }
+        next.push(d)
+    }
+    s.devices = move next
+    s.tail_at = s.now
+    s.tail_failures = 0
+    s.tail_error = .None
+    s.link_servers()
+    // This Mac, then servers, then the rest, each by name; what is offline comes last.
+    s.devices.sort_by { a, b =>
+        let (x, y) = (a.rank(), b.rank())
+        if x == y { std.text.cmp(a.name, b.name) } else { x.cmp(y) }
+    }
+    if s.known() != before { s.want_save = true }
+}
+
+fn Device.rank(d: Device) -> u64 { if d.this_mac { 0 } else if d.reach == .Offline { 3 } else if d.server.is_some() { 1 } else { 2 } }
+
+pub fn State.on_ssh_hosts(mut s: State, move all: Vec<SshHost>) {
+    s.ssh_hosts = .Some(move all)
+    if s.tail_at == 0 || s.tail_error.is_some() { return }
+    let before = s.known()
+    s.link_servers()
+    if s.known() != before { s.want_save = true }
+}
+
+/// The SSH host for a device. One that is already watched stays, so its history does too.
+fn State.host_of(s: State, d: Device) -> Option<str> {
+    // The scripts read /proc and systemd, so only Linux can answer them.
+    if d.this_mac || d.os != "linux" { return .None }
+    let found: Option<str> = .None
+    if s.ssh_hosts is .Some(all) {
+        for h in all {
+            if !has(d.names, h.address) { continue }
+            for v in s.servers { if v.host == h.alias { return .Some(h.alias.clone()) } }
+            if found.is_none() { found = .Some(h.alias.clone()) }
+        }
+    }
+    found
+}
+
+/// Makes the servers match the network: one for each Linux device with an entry in the SSH config.
+fn State.link_servers(mut s: State) {
+    if s.ssh_hosts.is_none() { return }
+    let wanted: Vec<str> = []
+    for i in 0..s.devices.len() {
+        s.devices[i].server = .None
+        let .Some(host) = s.host_of(s.devices[i]) else { continue }
+        wanted.push(host.clone())
+        // `HOMELAB_HOST` has the last word on which servers there are.
+        if s.kept_servers.is_none() && s.add_host(host).is_ok() { s.want_save = true }
+        for v in s.servers { if v.host == host { s.devices[i].server = .Some(v.id) } }
+    }
+    if s.kept_servers.is_some() { return }
+    let gone: Vec<u64> = []
+    for v in s.servers { if !has(wanted, v.host) { gone.push(v.id) } }
+    for id in gone { s.remove_server(id) }
+}
+
+/// This Mac's own readings, in the format of `METRICS_SCRIPT`; see `hl_mac_stats`.
+pub fn State.on_mac(mut s: State, text: str) {
+    if parse_sample(text) is .Ok(x) { s.mac.add(x.clone(), s.now) }
+    s.battery = .None
+    for l in text.lines() { if l.starts_with("battery=") { s.battery = .Some(strip_prefix(l, "battery=")) } }
+}

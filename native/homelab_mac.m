@@ -1,17 +1,23 @@
 // The few macOS pieces Blood's packages don't cover: child processes with pollable pipes, the
-// menu-bar item, Open at Login, and the system appearance.
+// menu-bar item, Open at Login, the system appearance, and this Mac's own readings.
 //
 // Everything runs on the main thread. AppKit callbacks queue a short text event and write one
 // byte to a pipe; the Blood loop watches that pipe and reads the events with hl_next_event.
 
 #import <AppKit/AppKit.h>
+#import <IOKit/ps/IOPSKeys.h>
+#import <IOKit/ps/IOPowerSources.h>
 #import <ServiceManagement/ServiceManagement.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/mount.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -283,3 +289,74 @@ uint32_t hl_dark(void) {
 }
 
 void hl_activate(void) { [NSApp activateIgnoringOtherApps:YES]; }
+
+// ------------------------------------------------------------------ this Mac
+
+/// "80%, charging", or nil without a battery.
+static NSString *battery(void) {
+    CFTypeRef info = IOPSCopyPowerSourcesInfo();
+    if (!info) return nil;
+    NSArray *all = CFBridgingRelease(IOPSCopyPowerSourcesList(info));
+    NSString *text = nil;
+    for (id one in all) {
+        NSDictionary *d = (__bridge NSDictionary *)IOPSGetPowerSourceDescription(info, (__bridge CFTypeRef)one);
+        // A UPS is a power source too.
+        if (![d[@kIOPSTypeKey] isEqual:@kIOPSInternalBatteryType]) continue;
+        int most = [d[@kIOPSMaxCapacityKey] intValue];
+        int pct = most > 0 ? [d[@kIOPSCurrentCapacityKey] intValue] * 100 / most : 0;
+        bool plugged = [d[@kIOPSPowerSourceStateKey] isEqual:@kIOPSACPowerValue];
+        text = [NSString stringWithFormat:@"%d%%%@", pct, [d[@kIOPSIsChargingKey] boolValue] ? @", charging" : plugged ? @", plugged in" : @""];
+    }
+    CFRelease(info);
+    return text;
+}
+
+/// This Mac's readings as `key=value` lines, like the servers' poll script. No child process, so it costs
+/// next to nothing. Returns the length, or 0 when they don't fit.
+uint64_t hl_mac_stats(uint8_t *buf, size_t len) {
+    // Called from the Blood loop, where no pool is drained.
+    @autoreleasepool {
+    static host_t host;
+    if (!host) host = mach_host_self();
+    NSMutableString *out = [NSMutableString string];
+
+    char chip[128] = "";
+    size_t n = sizeof chip;
+    sysctlbyname("machdep.cpu.brand_string", chip, &n, NULL, 0);
+    NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+    [out appendFormat:@"model=%s\nos=macOS %ld.%ld\n", chip, (long)os.majorVersion, (long)os.minorVersion];
+
+    struct timeval boot = {0}, now;
+    n = sizeof boot;
+    gettimeofday(&now, NULL);
+    if (sysctlbyname("kern.boottime", &boot, &n, NULL, 0) == 0) [out appendFormat:@"uptime=%ld\n", (long)(now.tv_sec - boot.tv_sec)];
+
+    host_cpu_load_info_data_t cpu;
+    mach_msg_type_number_t c = HOST_CPU_LOAD_INFO_COUNT;
+    if (host_statistics(host, HOST_CPU_LOAD_INFO, (host_info_t)&cpu, &c) == KERN_SUCCESS)
+        [out appendFormat:@"cpu=%u %u %u %u\n", cpu.cpu_ticks[CPU_STATE_USER], cpu.cpu_ticks[CPU_STATE_NICE], cpu.cpu_ticks[CPU_STATE_SYSTEM], cpu.cpu_ticks[CPU_STATE_IDLE]];
+
+    // "Memory used" as Activity Monitor counts it: apps, wired and compressed.
+    vm_statistics64_data_t vm;
+    c = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &c) == KERN_SUCCESS) {
+        uint64_t total = NSProcessInfo.processInfo.physicalMemory;
+        uint64_t apps = vm.internal_page_count > vm.purgeable_count ? vm.internal_page_count - vm.purgeable_count : 0;
+        uint64_t used = (apps + vm.wire_count + vm.compressor_page_count) * vm_kernel_page_size;
+        [out appendFormat:@"mem=%llu %llu 0 0\n", total / 1024, (used < total ? total - used : 0) / 1024];
+    }
+
+    struct statfs fs;
+    if (statfs("/System/Volumes/Data", &fs) == 0) {
+        uint64_t size = (uint64_t)fs.f_blocks * fs.f_bsize;
+        [out appendFormat:@"disk=/ %llu %llu\n", size, size - (uint64_t)fs.f_bavail * fs.f_bsize];
+    }
+    NSString *power = battery();
+    if (power) [out appendFormat:@"battery=%@\n", power];
+
+    NSData *d = [out dataUsingEncoding:NSUTF8StringEncoding];
+    if (d.length > len) return 0;
+    memcpy(buf, d.bytes, d.length);
+    return d.length;
+    }
+}

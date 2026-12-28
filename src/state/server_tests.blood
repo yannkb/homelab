@@ -11,23 +11,6 @@ priv fn pair() -> State {
     s
 }
 
-test "the server list takes valid, new names and keeps one" {
-    let s = State.new([])
-    assert s.servers.len() == 1 && s.here().host == "beelink"
-    for bad in ["-oProxyCommand=x", "a b", "", "beelink"] {
-        s.new_host = bad.clone()
-        s.add_server()
-        assert s.servers.len() == 1 && s.form_error.is_some() && !s.want_save
-    }
-    s.new_host = " pi@10.0.0.2 "
-    s.add_server()
-    assert s.here().host == "pi@10.0.0.2" && s.want_save && s.form_error.is_none()
-    s.remove_server(s.servers[1].id.clone())
-    assert s.here().host == "beelink"
-    s.remove_server(s.servers[0].id.clone())
-    assert s.servers.len() == 1
-}
-
 test "removing another server keeps the one on screen" {
     let s = State.new(["a", "b", "c"])
     s.select(3)

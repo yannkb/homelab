@@ -1,4 +1,4 @@
-/// What the app remembers between runs: the servers, the alert limits and the snoozed alerts.
+/// What the app remembers between runs: the servers and devices last seen, the alert limits and the snoozed alerts.
 /// `src/io/store.blood` reads and writes it as JSON.
 namespace homelab
 
@@ -33,6 +33,7 @@ pub struct Settings {
     servers: Vec<str> = []
     limits: Limits = Limits {}
     snoozes: Vec<Snooze> = []
+    devices: Vec<Known> = []
 }
 
 /// One step up or down. A warning always stays below its critical limit.

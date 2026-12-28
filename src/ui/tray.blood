@@ -13,6 +13,7 @@ pub fn State.tray_look(s: State) -> u32 {
 
 /// One line about every server.
 pub fn State.summary(s: State) -> str {
+    if s.servers.is_empty() { return "No servers" }
     if s.servers.len() == 1 { return s.here().status_text() }
     let up: u64 = 0
     for v in s.servers { if v.is_online() { up += 1 } }
@@ -39,6 +40,7 @@ pub fn State.tray_menu(s: State) -> str {
         let figures = v.figures()
         if !figures.is_empty() { rows.push("\t$figures") }
     }
+    if s.servers.is_empty() { rows.push("\tNo servers") }
     let shown: u64 = 0
     for i in 0..s.servers.len() {
         for a in s.servers[i].alerts {

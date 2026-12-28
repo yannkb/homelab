@@ -9,6 +9,11 @@ namespace homelab
 
 /// Pause after a poll ends. The loop looks once a second, so polls land about 3 s apart.
 const POLL_PAUSE: u64 = 2500000000
+/// The private network is read every 10 s while Devices shows, and every minute otherwise.
+const TAILNET_PAUSE: u64 = 10000000000
+const TAILNET_AWAY: u64 = 50000000000
+/// The SSH config is read again every this many readings of the network.
+const SSH_HOSTS_EVERY: u64 = 20
 /// Services and containers refresh every this many polls.
 const INVENTORY_EVERY: u64 = 4
 const LOG_LINES: u64 = 400
@@ -25,6 +30,7 @@ pub extern service HlSys {
     fn tray_set(look: u32, tip: [u8], menu: [u8]) = "hl_tray_set"
     fn dark() -> u32 = "hl_dark"
     fn activate() = "hl_activate"
+    fn mac_stats(mut into: [u8]) -> u64 = "hl_mac_stats"
 }
 
 @derive(Copy, Eq)
@@ -42,6 +48,8 @@ enum Task {
     /// Report a failure under this title; ignore success.
     Report { title: str }
     Ignore
+    Tailnet
+    SshHosts
 }
 
 struct Request { lane: Lane, task: Task, argv: Vec<str>, timeout_s: u64 }
@@ -59,7 +67,7 @@ struct Child {
     timeout_s: u64
 }
 
-/// The requests of one server.
+/// The requests of one server, or with the id `THIS_MAC`, those about the private network.
 pub struct Backend {
     /// `Server.id`.
     id: u64
@@ -160,10 +168,22 @@ pub fn Backend.close_done(mut b: Backend) needs { HlSys } {
     b.done_fds.clear()
 }
 
-/// Starts what is due, reads what arrived, and applies finished answers to the state.
-/// Returns whether the state changed.
-pub fn Backend.pump(mut b: Backend, mut s: State) -> bool needs { HlSys } {
-    let .Some(at) = s.index_of(b.id) else { return false }
+/// Queues the readings of the private network that are due.
+fn Backend.ask_network(mut b: Backend, s: State) {
+    let watched = s.page == .Devices && s.window_open
+    let due = b.next_poll != std.u64.MAX && s.now >= b.next_poll + if watched || b.next_poll == 0 { 0 } else { TAILNET_AWAY }
+    if due && !b.lane_busy(.Poll) {
+        b.waiting.push(Request { lane: .Poll, task: .Tailnet, argv: ["sh", "-c", TAILNET_SCRIPT], timeout_s: 10 })
+        b.next_poll = std.u64.MAX
+    }
+    if b.want_inventory && !b.lane_busy(.Read) {
+        b.want_inventory = false
+        b.waiting.push(Request { lane: .Read, task: .SshHosts, argv: ["sh", "-c", SSH_HOSTS_SCRIPT], timeout_s: 20 })
+    }
+}
+
+/// Queues the polls of server `at` that are due.
+fn Backend.ask_server(mut b: Backend, mut s: State, at: u64) {
     if s.now >= b.next_poll && !b.lane_busy(.Poll) {
         let argv = script_argv(b.host, if s.wants_procs(at) { "$METRICS_SCRIPT$PROCS_SCRIPT" } else { METRICS_SCRIPT })
         b.waiting.push(Request { lane: .Poll, task: .Sample, argv: move argv, timeout_s: 12 })
@@ -174,6 +194,12 @@ pub fn Backend.pump(mut b: Backend, mut s: State) -> bool needs { HlSys } {
         s.servers[at].links_due = .None
         b.waiting.push(Request { lane: .Loose, task: .Ports, argv: script_argv(b.host, PORTS_SCRIPT), timeout_s: 20 })
     }
+}
+
+/// Starts what is due, reads what arrived, and applies finished answers to the state.
+/// Returns whether the state changed.
+pub fn Backend.pump(mut b: Backend, mut s: State) -> bool needs { HlSys } {
+    if b.id == THIS_MAC { b.ask_network(s) } else if s.index_of(b.id) is .Some(at) { b.ask_server(mut s, at) } else { return false }
     // An open menu or a sleeping Mac pauses this loop; that time doesn't count against a request.
     let gap = monus(s.now, b.last_pump)
     if b.last_pump > 0 && gap > 3 * SECOND { for i in 0..b.running.len() { b.running[i].started += gap } }
@@ -274,8 +300,23 @@ fn Backend.launch(mut b: Backend, mut s: State) -> bool needs { HlSys } {
 }
 
 fn Backend.finish(mut b: Backend, mut s: State, move task: Task, move res: Result<str, str>) {
-    let .Some(at) = s.index_of(b.id) else { return }
+    // The network's own answers are about no server.
+    let found = s.index_of(b.id)
+    if found.is_none() && b.id != THIS_MAC { return }
+    let at = found ?? 0
     match move task {
+        .Tailnet => {
+            s.on_tailnet(match move res {
+                .Ok(out) => parse_tailnet(out)
+                .Err(e) => .Err(move e)
+            })
+            b.polls += 1
+            if b.polls % SSH_HOSTS_EVERY == 0 { b.want_inventory = true }
+            // A refresh asked for meanwhile has already pulled the next one forward.
+            if b.next_poll == std.u64.MAX { b.next_poll = s.now + TAILNET_PAUSE }
+        }
+        // Without an answer the servers stay as they were.
+        .SshHosts => if move res is .Ok(out) { s.on_ssh_hosts(parse_ssh_hosts(out)) }
         .Sample => {
             let parsed: Result<Sample, str> = match move res {
                 .Ok(out) => parse_sample(out)

@@ -1,15 +1,17 @@
 # Homelab
 
-A small native macOS dashboard for homelab servers (a Raspberry Pi here), written in
-[Blood](https://github.com/anomalyco/blood).
-Everything goes over SSH; nothing is installed on the servers.
-
-*Written with AI.*
+A small native macOS app that watches the devices of a private network, written in
+[Blood](https://github.com/anomalyco/blood). It is a layer on top of [Tailscale](https://tailscale.com):
+Tailscale says which devices there are, and SSH gives the details of the servers among them.
+Beyond that, nothing is installed on the servers.
 
 ## What it does
 
+- **Devices**: a card for every device of the tailnet, with how this Mac reaches it, the traffic
+  between them, and when an offline one was last seen. Servers and this Mac also show CPU, memory,
+  storage and uptime. Click a server to open its pages. Without Tailscale, the last known devices stay.
 - **Several servers**: switch between them in the sidebar. Each one keeps its own polling, alerts and
-  terminal. Add or remove them with the rack button at the top of the sidebar.
+  terminal.
 - **Overview**: host, OS and kernel, CPU, memory, temperature and network over 5 minutes, 24 hours or
   7 days, the processes using the most CPU or memory, load, uptime, swap, power (under-voltage),
   every disk, and a services summary.
@@ -31,13 +33,21 @@ Everything goes over SSH; nothing is installed on the servers.
   host status, CPU, memory, temperature, alerts, shortcuts, and **Open at Login**. Closing the
   window keeps the app in the menu bar.
 
-Shortcuts: ⌘1 to ⌘5 switch pages, ⌘R refreshes, ⌘T opens the terminal, ⇧⌘B toggles the sidebar.
+Shortcuts: ⌘0 shows the devices, ⌘1 to ⌘5 switch pages, ⌘R refreshes, ⌘T opens the terminal, ⇧⌘B toggles the sidebar.
 
 ## Setup
 
-Each server must be reachable with `ssh <host>` without a password prompt (key auth), and
-`sudo -n systemctl …` must work for restarts and power actions. The first run shows `beelink` from
-`~/.ssh/config`; add your own servers in the app. `HOMELAB_HOST=a,b` replaces the list for one run.
+Tailscale must run on this Mac. There is no list of servers to keep: a Linux device of the tailnet is a
+server once `~/.ssh/config` has a `Host` entry whose `HostName` is its Tailscale address or name.
+
+```
+Host nas
+    HostName 100.64.0.2
+    User me
+```
+
+`ssh <host>` must work without a password prompt (key auth), and `sudo -n systemctl …` must work for
+restarts and power actions. `HOMELAB_HOST=a,b` picks the servers for one run, on the tailnet or not.
 
 ```sh
 blood build && ./homelab       # dev build
@@ -66,15 +76,15 @@ blood test                                                          # parsing, a
 ./homelab --headless-daemon --snap out.png --page logs              # still of the live server after 9 s
 ```
 
-Scenes: `overview`, `services`, `logs`, `alerts`, `power`, `add`, `offline`, `terminal`, `history`, `servers`. Add `--light` for the light theme.
+Scenes: `overview`, `services`, `logs`, `alerts`, `power`, `add`, `offline`, `terminal`, `history`, `servers`, `devices`, `untailed`. Add `--light` for the light theme.
 
 There are no threads. SSH runs as child processes whose pipes wake the UI loop in `src/main.blood`.
 
 | Path | What it holds |
 | --- | --- |
 | `src/main.blood` | Entry point and the window loop |
-| `src/state/` | State and actions (`app`), one server (`server`), server scripts and parsing (`model`), alert rules (`alerts`), limits and snoozes (`settings`), the longer charts (`history`), sample data for the scenes (`demo`) |
+| `src/state/` | State and actions (`app`), the devices (`devices`), reading Tailscale (`tailnet`, the only file that knows it), one server (`server`), server scripts and parsing (`model`), alert rules (`alerts`), limits and snoozes (`settings`), the longer charts (`history`), sample data for the scenes (`demo`) |
 | `src/io/` | SSH jobs (`remote`), terminal session (`term`), saved files (`store`) |
 | `src/ui/` | Window, pages, dialogs, charts, menu-bar item (`tray`) |
-| `native/homelab_mac.m` | Menu bar, Open at Login, child processes |
+| `native/homelab_mac.m` | Menu bar, Open at Login, child processes, this Mac's readings |
 | `scripts/bundle.sh` | Builds and installs `Homelab.app` |

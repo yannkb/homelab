@@ -228,6 +228,7 @@ fn paint_screen(mut v: ui.View<Msg>, s: State, t: vt.Terminal) {
 
 fn dialogs(mut v: ui.View<Msg>, s: State, k: Look) {
     let .Some(m) = s.modal else { return }
+    if s.servers.is_empty() { return }
     let host = s.name()
     match m {
         .Power => {
@@ -237,13 +238,6 @@ fn dialogs(mut v: ui.View<Msg>, s: State, k: Look) {
                     button(mut v, "off", k, .Danger, "", "Shut down", true, .DoPower(.Shutdown))
                     button(mut v, "reboot", k, .Contrast, "", "Restart", true, .DoPower(.Reboot))
                 }
-            }
-        }
-        .Servers => {
-            dialog(mut v, k, 460.0, "Servers", "Each one must answer to `ssh <host>` without asking for a password.") { mut v =>
-                servers_list(mut v, s, k)
-                if s.form_error is .Some(e) { callout(mut v, "error", k, .Bad, "Can't add this server", e) }
-                actions(mut v, k) { mut v => button(mut v, "add", k, .Contrast, "", "Add", !s.new_host.trim().is_empty(), .AddServer) }
             }
         }
         .RemoveContainer(name) => {
@@ -264,20 +258,6 @@ fn dialogs(mut v: ui.View<Msg>, s: State, k: Look) {
             }
         }
     }
-}
-
-fn servers_list(mut v: ui.View<Msg>, s: State, k: Look) {
-    for one in s.servers {
-        v.row("host-${one.id}", mid(8.0)) { mut v =>
-            dot(mut v, "dot", k, one.tone())
-            line(mut v, "host", one.host, 13.0, ui.FACE_MEDIUM, k.text)
-            fill_line(mut v, "status", one.status_text(), 12.0, ui.FACE_REGULAR, k.muted)
-            let many = s.servers.len() > 1
-            icon_button(mut v, "remove", k, "trash", if many { "Take ${one.host} off the list" } else { "The last server stays" }, many, .RemoveServer(one.id))
-        }
-    }
-    input(mut v, "new-host", k, "Host from ~/.ssh/config, or user@address", s.new_host, 10.0) { move text => .NewHost(move text) }
-    v.on_key(.Enter, ui.Mods {}, .AddServer)
 }
 
 fn form_row(mut v: ui.View<Msg>, k: Look, at: u64, label: str, hint: str, value: str, field: FormField) {

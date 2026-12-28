@@ -166,19 +166,12 @@ test "chart axes and picking" {
     assert chart_pick(50.0, 42.0, 100.0, 1).is_none()
 }
 
-test "the sidebar switches servers, and the dialog adds and removes them" {
+test "the sidebar switches servers" {
     let g = rig("servers")
-    let at = ui.key("root").child("dialog").child("center").child("middle").child("panel")
-    g.click(at.child("new-host"))
-    g.send(.Commit { text: "beta" })
-    g.send(.Key { key: .Enter })
-    assert g.s.servers.len() == 3 && g.s.here().host == "beta" && g.s.modal.is_none()
+    g.click(split().child("nav").child("rows").child("server-2").child("hit"))
+    assert g.s.at == 1
     g.click(split().child("nav").child("rows").child("server-1").child("hit"))
     assert g.s.at == 0
-    g.click(split().child("nav").child("rows").child("top").child("servers").child("hit"))
-    assert g.s.modal == .Some(.Servers)
-    g.click(at.child("host-3").child("remove").child("hit"))
-    assert g.s.servers.len() == 2
 }
 
 test "alerts snooze and wake from the page, and limits step" {
@@ -203,4 +196,41 @@ test "the range and process switches, and a web page button" {
     assert h.s.outbox.len() == 1
     assert h.s.outbox[0].job is .Open { url } && url == "http://192.0.2.10:8081/"
     assert h.w.rect_of(row_tool("unit-list", "unit-sshd.service", "open")).is_none()
+}
+
+test "a device card opens its server, and only servers open" {
+    let g = rig("devices")
+    let main = panel().child("page-5").child("devices").child("all").child("main")
+    g.click(main.child("row-1").child("device-2").child("hit"))
+    assert g.s.page == .Devices
+    g.click(main.child("row-0").child("device-1").child("hit"))
+    assert g.s.page == .Overview && g.s.at == 0
+    g.send(.Key { key: .Char { ch: '0' }, mods: ui.Mods { cmd: true } })
+    assert g.s.page == .Devices
+    g.click(split().child("nav").child("rows").child("server-1").child("hit"))
+    assert g.s.page == .Overview
+}
+
+test "without a server only Devices opens" {
+    let g = rig("devices")
+    g.s.remove_server(1)
+    g.w.invalidate()
+    g.step()
+    assert g.s.servers.is_empty() && g.s.page == .Devices && g.w.rect_of(nav("Overview")).is_none()
+    let keys: Vec<u32> = ['1', '5', 't']
+    for ch in keys { g.send(.Key { key: .Char { ch }, mods: ui.Mods { cmd: true } }) }
+    assert g.s.page == .Devices
+    g.s.go(.Terminal)
+    g.s.do_power(.Reboot)
+    assert g.s.page == .Devices && g.s.servers.is_empty()
+}
+
+test "a card shows no old readings for a server that stopped answering" {
+    let g = rig("devices")
+    let words = panel().child("page-5").child("devices").child("all").child("main").child("row-0").child("device-1").child("words")
+    assert g.w.rect_of(words.child("storage")).is_some()
+    for i in 0..2u64 { g.s.on_sample(0, .Err("timed out"), (1000 + i) * SECOND) }
+    g.w.invalidate()
+    g.step()
+    assert g.w.rect_of(words.child("storage")).is_none() && g.w.rect_of(words.child("status")).is_some()
 }

@@ -1,7 +1,7 @@
 /// Sample data for headless scenes (`--scene NAME`), so the UI can be checked without a server.
 namespace homelab
 
-pub const SCENES: [str; 10] = ["overview", "services", "logs", "alerts", "power", "add", "offline", "terminal", "history", "servers"]
+pub const SCENES: [str; 12] = ["overview", "services", "logs", "alerts", "power", "add", "offline", "terminal", "history", "servers", "devices", "untailed"]
 
 fn wobble(i: u64, amp: f64, speed: f64) -> f64 { std.f64.sin(i.to_f64() * speed) * amp }
 
@@ -84,6 +84,22 @@ fn demo_history(wall: i64) -> History {
     h
 }
 
+/// A curve of made-up readings around `mid`.
+fn demo_curve(mid: f64, amp: f64, speed: f64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..60u64 { out.push((mid + wobble(i, amp, speed) + wobble(i, amp * 0.5, speed * 3.7)).to_f32()) }
+    out
+}
+
+fn demo_devices(server: u64, wall: i64) -> Vec<Device> {
+    [
+        Device { id: "1", name: "MacBook Air", os: "macOS", this_mac: true, reach: .ThisMac }
+        Device { id: "2", name: "beelink", os: "linux", reach: .Direct, server: .Some(server), received: 18161955512, sent: 480774272, down: demo_curve(900000.0, 600000.0, 0.3), up: demo_curve(90000.0, 50000.0, 0.5) }
+        Device { id: "3", name: "iphone", os: "iOS", reach: .Direct, received: 189184, sent: 2058376, down: demo_curve(500.0, 320.0, 0.6), up: demo_curve(2200.0, 1400.0, 0.4) }
+        Device { id: "4", name: "raspberrypi", os: "linux", reach: .Offline, seen: wall - 3 * 86400 }
+    ]
+}
+
 /// Fills the state for scene `name`; false when there is no such scene.
 pub fn load_scene(mut s: State, name: str) -> bool {
     let known = false
@@ -108,7 +124,14 @@ pub fn load_scene(mut s: State, name: str) -> bool {
         s.servers[1].online = .Some(false)
         s.servers[1].failures = 3
         s.reevaluate(1)
-        s.open_servers()
+    }
+    if name == "devices" || name == "untailed" {
+        s.devices = demo_devices(s.servers[0].id, s.wall)
+        s.mac = Metrics { last: .Some(Sample { model: "Apple M1", os: "macOS 27.3", uptime_s: 486000.0, disks: [Disk { mount: "/", size: 494384795648, used: 312000000000 }] }), cpu: demo_curve(18.0, 9.0, 0.35), mem: demo_curve(61.0, 4.0, 0.12) }
+        s.battery = .Some("80%, charging")
+        s.page = .Devices
+        if s.servers[0].metrics.last is .Some(m) { s.servers[0].metrics.last = .Some(Sample { host: "beelink", model: "", os: "NixOS 26.11", ..m.clone() }) }
+        if name == "untailed" { s.lose_tailnet("Tailscale is off.") }
     }
     if name == "services" || name == "add" { s.page = .Services }
     if name == "add" { s.open_add() }

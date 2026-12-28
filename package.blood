@@ -5,7 +5,7 @@ Package {
     src: "src"
     deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "vt", source: .Blood, caps: [.Env] }, Dep { name: "pty", source: .Blood, allow_ffi: true }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }, Dep { name: "ui.tokens", source: .Blood }]
     ffi: Ffi {
-        symbols: ["hl_spawn", "hl_read", "hl_close", "hl_nonblock", "hl_reap", "hl_kill", "hl_start", "hl_next_event", "hl_tray_set", "hl_dark", "hl_activate"]
-        macos: Link { c_sources: ["native/homelab_mac.m"], c_flags: ["-std=c23", "-fobjc-arc"], frameworks: ["AppKit", "Foundation", "ServiceManagement"] }
+        symbols: ["hl_spawn", "hl_read", "hl_close", "hl_nonblock", "hl_reap", "hl_kill", "hl_start", "hl_next_event", "hl_tray_set", "hl_dark", "hl_activate", "hl_mac_stats"]
+        macos: Link { c_sources: ["native/homelab_mac.m"], c_flags: ["-std=c23", "-fobjc-arc"], frameworks: ["AppKit", "Foundation", "IOKit", "ServiceManagement"] }
     }
 }
