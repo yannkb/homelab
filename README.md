@@ -45,7 +45,7 @@ scripts/bundle.sh              # dist/Homelab.app, signed for this Mac only
 scripts/bundle.sh --install    # also replaces /Applications/Homelab.app (the old one goes to the Trash)
 ```
 
-Then pick "Open at Login" in the menu bar. It needs macOS 15 and Blood 0.0.24.
+Then pick "Open at Login" in the menu bar. It needs macOS 15 and Blood 0.0.25.
 
 The app shares one SSH connection (`ControlMaster`, socket `~/.ssh/homelab-*`), so a poll costs a
 few milliseconds and adds nothing to the server's journal after the first login.
