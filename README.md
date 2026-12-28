@@ -57,8 +57,9 @@ scripts/bundle.sh --install    # also replaces /Applications/Homelab.app (the ol
 
 Then pick "Open at Login" in the menu bar. It needs macOS 15 and Blood 0.0.25.
 
-The app shares one SSH connection (`ControlMaster`, socket `~/.ssh/homelab-*`), so a poll costs a
-few milliseconds and adds nothing to the server's journal after the first login.
+The app shares one SSH connection (`ControlMaster`, socket `~/.ssh/homelab-*`), so a poll adds
+nothing to the server's journal after the first login. The poll script runs in the shell alone; disks and failed
+services, which take other programs, are read once in four polls.
 
 To find web pages, the app runs `sudo -n ss` on the server at launch, on refresh and when a service
 starts or stops, then tries the open ports from this Mac. Without that right, services get no link;

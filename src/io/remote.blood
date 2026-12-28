@@ -14,7 +14,7 @@ const TAILNET_PAUSE: u64 = 10000000000
 const TAILNET_AWAY: u64 = 50000000000
 /// The SSH config is read again every this many readings of the network.
 const SSH_HOSTS_EVERY: u64 = 20
-/// Services and containers refresh every this many polls.
+/// Services, containers, disks and failed units refresh every this many polls.
 const INVENTORY_EVERY: u64 = 4
 const LOG_LINES: u64 = 400
 
@@ -182,10 +182,18 @@ fn Backend.ask_network(mut b: Backend, s: State) {
     }
 }
 
+/// Whether this poll also reads what changes slowly.
+fn Backend.wants_all(b: Backend) -> bool { b.want_inventory || b.polls % INVENTORY_EVERY == 0 }
+
 /// Queues the polls of server `at` that are due.
 fn Backend.ask_server(mut b: Backend, mut s: State, at: u64) {
     if s.now >= b.next_poll && !b.lane_busy(.Poll) {
-        let argv = script_argv(b.host, if s.wants_procs(at) { "$METRICS_SCRIPT$PROCS_SCRIPT" } else { METRICS_SCRIPT })
+        let all = b.wants_all() || s.servers[at].metrics.last.is_none()
+        let slow = if all { SLOW_SCRIPT } else { "" }
+        // Cleared here and not with the answer: an action that ends meanwhile asks for another.
+        if all { b.want_inventory = false }
+        let procs = if s.wants_procs(at) { PROCS_SCRIPT } else { "" }
+        let argv = script_argv(b.host, "$METRICS_SCRIPT$slow$procs")
         b.waiting.push(Request { lane: .Poll, task: .Sample, argv: move argv, timeout_s: 12 })
         // Set for real when this poll ends.
         b.next_poll = std.u64.MAX
@@ -322,10 +330,11 @@ fn Backend.finish(mut b: Backend, mut s: State, move task: Task, move res: Resul
                 .Ok(out) => parse_sample(out)
                 .Err(e) => .Err(move e)
             }
-            let ok = parsed.is_ok()
+            let full = if parsed is .Ok(x) { x.full } else { false }
+            // After a failure the server may have restarted, so nothing is carried over.
+            if parsed.is_err() { b.want_inventory = true }
             s.on_sample(at, move parsed, s.now)
-            if ok && (b.want_inventory || b.polls % INVENTORY_EVERY == 0) {
-                b.want_inventory = false
+            if full {
                 b.waiting.push(Request { lane: .Poll, task: .Services, argv: script_argv(b.host, SERVICES_SCRIPT), timeout_s: 20 })
             } else if b.next_poll == std.u64.MAX {
                 b.next_poll = s.now + POLL_PAUSE
