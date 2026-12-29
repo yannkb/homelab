@@ -353,14 +353,16 @@ pub fn Metrics.mem_now(m: Metrics) -> Option<f32> { last_of(m.mem) }
 
 // ---------------------------------------------------------------- services
 
-/// The slower inventory script: systemd units, enabled unit files, containers and their stats.
+/// The slower inventory script: systemd units, those enabled, containers and their stats. The links in
+/// /etc say what is enabled: for `list-unit-files`, systemd reads every unit file again, 1.4 s of CPU
+/// on the Beelink at each poll.
 pub const SERVICES_SCRIPT: str = r#"
 echo "@@docker"
 command -v docker >/dev/null 2>&1 && echo yes
 echo "@@units"
 systemctl list-units --type=service --all --no-legend --plain --no-pager 2>/dev/null
 echo "@@enabled"
-systemctl list-unit-files --type=service --state=enabled --no-legend --plain --no-pager 2>/dev/null | awk '{print $1}'
+for l in /etc/systemd/system/*.wants/*.service /etc/systemd/system/*.requires/*.service; do echo "${l##*/}"; done
 echo "@@containers"
 docker ps -a --format '{{json .}}' 2>/dev/null
 echo "@@stats"

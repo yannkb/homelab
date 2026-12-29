@@ -115,6 +115,8 @@ test "parses inventory" {
     assert inv.docker
 }
 
+test "the inventory doesn't make systemd read every unit file" { assert !SERVICES_SCRIPT.contains("list-unit-files") }
+
 test "a server without Docker" {
     let inv = parse_inventory("@@docker\n@@units\njellyfin.service loaded active running Jellyfin\n@@enabled\n@@containers\n@@stats\n")
     assert !inv.docker
