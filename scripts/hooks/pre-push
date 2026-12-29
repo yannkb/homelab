@@ -1,0 +1,21 @@
+#!/bin/sh
+# Checks and tests each commit that is about to be pushed, in a clean copy: what lies uncommitted in the folder doesn't count.
+# Turned on once per clone: git config core.hooksPath scripts/hooks
+# `blood test` hangs when a C file doesn't compile, so it gets 5 minutes.
+set -eu
+PATH="$HOME/.blood/bin:$PATH"
+none=$(git hash-object --stdin </dev/null | tr '0-9a-f' '0')
+commits=$(while read -r _ sha _ _; do [ "$sha" = "$none" ] || git rev-parse "$sha^{commit}"; done | sort -u)
+copy=$(mktemp -d)
+trap 'rm -rf "$copy"' EXIT
+for c in $commits; do
+    mkdir "$copy/$c"
+    git archive -o "$copy/$c.tar" "$c"
+    tar -x -f "$copy/$c.tar" -C "$copy/$c"
+    (unset $(git rev-parse --local-env-vars); cd "$copy/$c" && blood check && perl -e 'alarm 300; exec @ARGV' blood test) >"$copy/log" 2>&1 </dev/null || {
+        tail -40 "$copy/log" >&2
+        echo "pre-push: $c fails, nothing was pushed" >&2
+        exit 1
+    }
+    tail -1 "$copy/log"
+done

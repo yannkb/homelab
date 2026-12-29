@@ -1,6 +1,7 @@
 This is a Blood package (`package.blood` + `.blood` files).
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood check` and `blood test` after edits (both auto-sync disk).
+`scripts/hooks/pre-push` runs both on each pushed commit. After cloning: `git config core.hooksPath scripts/hooks`.
 
 Homelab is a layer on top of a private network (Tailscale today): it watches the devices in it.
 
