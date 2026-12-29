@@ -47,6 +47,10 @@ priv fn panel() -> ui.Id { split().child("frame").child("panel") }
 
 priv fn nav(name: str) -> ui.Id { split().child("nav").child("rows").child("nav-$name").child("hit") }
 
+priv fn server_nav(id: u64) -> ui.Id { split().child("nav").child("rows").child("server-$id").child("hit") }
+
+priv fn Rig.y_of(g: Rig, id: ui.Id) -> f32 { if g.w.rect_of(id) is .Some(r) { r.y } else { -1.0 } }
+
 priv fn row_tool(list: str, row: str, tool: str) -> ui.Id {
     panel().child("page-1").child("services").child(list).child(row).child(tool).child("hit")
 }
@@ -63,6 +67,42 @@ test "the sidebar and shortcuts switch pages" {
     assert g.s.page == .Alerts
     g.send(.Key { key: .Char { ch: 'b' }, mods: ui.Mods { cmd: true, shift: true } })
     assert !g.s.sidebar_open && g.w.rect_of(nav("Services")).is_none()
+}
+
+test "the sidebar button stays beside the traffic lights" {
+    let g = rig("overview")
+    let .Some(a) = g.w.rect_of(split().child("nav").child("rows").child("top").child("fold")) else { fail std.NotFound {} }
+    // macOS centres its buttons at 26, and they end at 79.
+    assert a.y + a.h * 0.5 == 26.0 && a.x > 79.0
+    g.click(split().child("nav").child("rows").child("top").child("fold").child("hit"))
+    assert !g.s.sidebar_open
+    let .Some(b) = g.w.rect_of(panel().child("toolbar").child("tools").child("unfold")) else { fail std.NotFound {} }
+    assert b.x == a.x && b.y == a.y
+}
+
+test "a server's pages show only while it is open" {
+    let g = rig("servers")
+    assert g.y_of(server_nav(1)) < g.y_of(nav("Overview")) && g.y_of(nav("Terminal")) < g.y_of(server_nav(2))
+    // They move to the server picked, and the page stays.
+    g.click(nav("Logs"))
+    g.click(server_nav(2))
+    assert g.s.at == 1 && g.s.page == .Logs && g.y_of(server_nav(2)) < g.y_of(nav("Overview"))
+    // A click on the open one leaves it.
+    g.click(server_nav(2))
+    assert g.s.page == .Devices && g.w.rect_of(nav("Services")).is_none() && g.w.rect_of(server_nav(2)).is_some()
+    // Alerts is about every server.
+    g.click(nav("Alerts"))
+    assert g.s.page == .Alerts && g.w.rect_of(nav("Services")).is_none()
+    assert g.w.rect_of(panel().child("toolbar").child("tools").child("power")).is_none()
+    g.click(server_nav(2))
+    assert g.s.page == .Overview && g.s.at == 1
+    // Back on the same server, its logs are as they were left.
+    g.s.show_logs(.Unit("sshd.service"))
+    g.click(nav("Alerts"))
+    g.click(server_nav(2))
+    assert g.s.page == .Overview && g.s.log_src == .Unit("sshd.service")
+    g.click(server_nav(1))
+    assert g.s.log_src == .System
 }
 
 test "row buttons act on their own row" {

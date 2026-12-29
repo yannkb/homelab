@@ -11,7 +11,7 @@ const WINDOW: ui.app.Main = ui.app.MAIN
 
 fn spec(s: State) -> ui.app.WindowSpec {
     ui.app.WindowSpec {
-        kind: .Standard { initial_size: ui.app.Size.new(1120.0, 760.0), min: .Some(ui.app.Size.new(860.0, 560.0)), visible: s.window_open, close: .Ask }
+        kind: .Standard { initial_size: ui.app.Size.new(1120.0, 760.0), min: .Some(ui.app.Size.new(860.0, 560.0)), toolbar: .Unified {}, visible: s.window_open, close: .Ask }
         theme: s.look().theme()
         capacity: 4096
     }

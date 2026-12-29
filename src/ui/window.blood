@@ -52,8 +52,12 @@ pub enum Msg {
     DismissToast(u64)
 }
 
-pub const TOOLBAR_H: f32 = 48.0
 const INSET: f32 = 8.0
+/// The middle of the traffic lights, which macOS places; the sidebar button and the toolbar share that line.
+const LIGHTS_Y: f32 = 26.0
+/// Left edge of the sidebar button, after the traffic lights; they end at 79.
+const TOGGLE_X: f32 = 86.0
+pub const TOOLBAR_H: f32 = 2.0 * (LIGHTS_Y - INSET)
 const PAD: f32 = 20.0
 const SIDEBAR_MIN: f32 = 180.0
 const SIDEBAR_MAX: f32 = 340.0
@@ -232,22 +236,24 @@ fn sidebar(mut v: ui.View<Msg>, s: State, k: Look) {
     v.stack("nav", ui.Box { w: .Fixed { pt: s.sidebar_w }, h: .Fill }) { mut v =>
         v.col("rows", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets { left: 8.0, right: 8.0 } }) { mut v =>
             // The traffic lights sit at the left of this strip.
-            v.row("top", ui.Box { h: .Fixed { pt: 56.0 }, align: .Center, pad: ui.Insets { left: 74.0, top: 8.0 } }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed { pt: 2.0 * LIGHTS_Y }, align: .Center, pad: ui.Insets { left: TOGGLE_X - 8.0 } }) { mut v =>
                 icon_button(mut v, "fold", k, "sidebar.left", "Sidebar (⇧⌘B)", true, .ToggleSidebar)
             }
             nav_row(mut v, s, k, .Devices, "laptopcomputer.and.iphone", "")
-            v.spacer("over", .Fill, .Fixed { pt: 10.0 })
-            for i in 0..s.servers.len() { server_row(mut v, s, k, i) }
             if s.servers.is_empty() { return }
-            v.spacer("under", .Fill, .Fixed { pt: 10.0 })
-            let running = if s.here().running_count() is .Some(n) { "$n" } else { "" }
             let count = s.alert_count()
-            let firing = if count == 0 { "" } else { "$count" }
-            nav_row(mut v, s, k, .Overview, "gauge.with.needle", "")
-            nav_row(mut v, s, k, .Services, "shippingbox", running)
-            nav_row(mut v, s, k, .Logs, "text.alignleft", "")
-            nav_row(mut v, s, k, .Alerts, "bell", firing)
-            nav_row(mut v, s, k, .Terminal, "terminal", "")
+            nav_row(mut v, s, k, .Alerts, "bell", if count == 0 { "" } else { "$count" })
+            v.spacer("over", .Fill, .Fixed { pt: 10.0 })
+            for i in 0..s.servers.len() {
+                let open = i == s.at && s.page.of_server()
+                server_row(mut v, s, k, i, open)
+                if !open { continue }
+                let running = if s.here().running_count() is .Some(n) { "$n" } else { "" }
+                nav_row(mut v, s, k, .Overview, "gauge.with.needle", "")
+                nav_row(mut v, s, k, .Services, "shippingbox", running)
+                nav_row(mut v, s, k, .Logs, "text.alignleft", "")
+                nav_row(mut v, s, k, .Terminal, "terminal", "")
+            }
         }
         // The right edge drags to resize.
         v.row("edge", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -264,21 +270,22 @@ fn sidebar(mut v: ui.View<Msg>, s: State, k: Look) {
     }
 }
 
-fn server_row(mut v: ui.View<Msg>, s: State, k: Look, at: u64) {
+/// A server. Its pages show under it while it is `open`; a click opens it, or goes back to Devices.
+fn server_row(mut v: ui.View<Msg>, s: State, k: Look, at: u64, open: bool) {
     let one = s.servers[at]
     let name = s.label(at)
-    let away = s.page == .Devices
-    let on = one.id == s.here().id && s.servers.len() > 1 && !away
     v.stack("server-${one.id}", ui.Box { h: .Fixed { pt: 46.0 } }) { mut v =>
         let id = v.scope_id().child("hit")
         let st = v.style(ui.Style {
-            font: ui.Font.sized(0.0, 0), bg: .Some(ink(if on { k.nav } else { k.bg })), hover_bg: .Some(ink(if s.servers.len() > 1 || away { k.nav } else { k.bg })), radius: 6.0, focus_for: id
+            font: ui.Font.sized(0.0, 0), bg: .Some(ink(k.bg)), hover_bg: .Some(ink(k.nav)), radius: 6.0, focus_for: id
         })
-        v.button_box("hit", "$name, ${one.status_text()}", .Fill, .Fill, st, .SelectServer(one.id))
+        v.button_box("hit", "$name, ${one.status_text()}", .Fill, .Fill, st, if open { .Go(.Devices) } else { .SelectServer(one.id) })
+        if open { v.describe(ui.EXPANDED, "") }
         v.col("words", ui.Box { h: .Fill, gap: 3.0, justify: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
             v.row("name", mid(8.0)) { mut v =>
                 dot(mut v, "dot", k, one.tone())
                 fill_line(mut v, "text", name, 13.0, ui.FACE_MEDIUM, k.text)
+                icon(mut v, "fold", if open { "chevron.down" } else { "chevron.right" }, 12.0, k.faint)
             }
             fill_line(mut v, "status", one.status_text(), 12.0, ui.FACE_REGULAR, k.muted)
         }
@@ -289,13 +296,15 @@ fn server_row(mut v: ui.View<Msg>, s: State, k: Look, at: u64) {
 fn nav_row(mut v: ui.View<Msg>, s: State, k: Look, p: Page, symbol: str, detail: str) {
     let on = s.page == p
     let color = if on { k.text } else { k.muted }
+    // Under the name of its server.
+    let left: f32 = if p.of_server() { 24.0 } else { 8.0 }
     v.stack("nav-${p.title()}", ui.Box { h: .Fixed { pt: 32.0 } }) { mut v =>
         let id = v.scope_id().child("hit")
         let st = v.style(ui.Style {
             font: ui.Font.sized(0.0, 0), bg: .Some(ink(if on { k.nav } else { k.bg })), hover_bg: .Some(ink(k.nav)), radius: 6.0, focus_for: id
         })
         v.button_box("hit", p.title(), .Fill, .Fill, st, .Go(p))
-        v.row("words", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.row("words", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets { left, right: 8.0 } }) { mut v =>
             icon(mut v, "icon", symbol, 16.0, color)
             fill_line(mut v, "label", p.title(), 13.0, ui.FACE_REGULAR, color)
             if !detail.is_empty() { line(mut v, "detail", detail, 12.0, ui.FACE_REGULAR, k.muted) }
@@ -309,13 +318,14 @@ fn toolbar(mut v: ui.View<Msg>, s: State, k: Look) {
         v.row("title", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => line(mut v, "text", s.page.title(), 13.0, ui.FACE_MEDIUM, k.text) }
         v.row("tools", ui.Box { h: .Fill, gap: 4.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
             if !s.sidebar_open {
-                v.spacer("lights", .Fixed { pt: 66.0 }, .Fixed { pt: 1.0 })
+                // After the panel's edge, this row's padding and its gap.
+                v.spacer("lights", .Fixed { pt: TOGGLE_X - INSET - 16.0 }, .Fixed { pt: 1.0 })
                 icon_button(mut v, "unfold", k, "sidebar.left", "Sidebar (⇧⌘B)", true, .ToggleSidebar)
             }
             gap_x(mut v, "gap")
             icon_button(mut v, "refresh", k, "arrow.clockwise", "Refresh (⌘R)", true, .Refresh)
-            // These act on one server, and Devices shows them all.
-            if s.page == .Devices { return }
+            // These act on one server.
+            if !s.page.of_server() { return }
             icon_button(mut v, "terminal", k, "terminal", "Terminal (⌘T)", true, .Go(.Terminal))
             button(mut v, "power", k, .Ghost, "power", "Power", s.is_online() && s.here().power.is_none(), .Ask(.Power))
         }

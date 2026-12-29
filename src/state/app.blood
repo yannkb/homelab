@@ -9,8 +9,11 @@ pub const SECOND: u64 = 1000000000
 @derive(Copy, Eq)
 pub enum Page { Devices, Overview, Services, Logs, Alerts, Terminal }
 
-/// The pages of one server, in sidebar and shortcut order.
+/// The pages with a number key, in that order.
 pub const PAGES: [Page; 5] = [.Overview, .Services, .Logs, .Alerts, .Terminal]
+
+/// Whether `p` shows one server. Devices and Alerts are about all of them.
+pub fn Page.of_server(p: Page) -> bool { p != .Devices && p != .Alerts }
 
 pub fn Page.title(p: Page) -> str {
     match p {
@@ -241,7 +244,7 @@ pub fn State.remove_server(mut s: State, id: u64) {
     s.at = 0
     // A dialog or a terminal was for the server that left; the next click or key must not reach another.
     s.modal = .None
-    s.go(.Devices)
+    if s.page.of_server() { s.go(.Devices) }
     s.arrive()
 }
 
@@ -249,10 +252,9 @@ pub fn State.select(mut s: State, id: u64) {
     let .Some(i) = s.index_of(id) else { return }
     // A dialog names the server it was opened for; it must not act on another one.
     s.modal = .None
-    // Devices belongs to no server, so picking one leaves it.
-    let from_devices = s.page == .Devices
-    if from_devices { s.page = .Overview }
-    if i == s.at && !from_devices { return }
+    // Devices and Alerts belong to no server, so picking one leaves them.
+    if !s.page.of_server() { s.go(.Overview) }
+    if i == s.at { return }
     s.at = i
     s.arrive()
 }

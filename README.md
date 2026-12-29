@@ -10,8 +10,9 @@ Beyond that, nothing is installed on the servers.
 - **Devices**: a card for every device of the tailnet, with how this Mac reaches it, the traffic
   between them, and when an offline one was last seen. Servers and this Mac also show CPU, memory,
   storage and uptime. Click a server to open its pages. Without Tailscale, the last known devices stay.
-- **Several servers**: switch between them in the sidebar. Each one keeps its own polling, alerts and
-  terminal.
+- **Several servers**: the sidebar lists them, and the pages of the open one show under its name. Pick
+  another to switch, or click the open one to go back to the devices. Each server keeps its own polling,
+  alerts and terminal.
 - **Overview**: host, OS and kernel, CPU, memory, temperature and network over 5 minutes, 24 hours or
   7 days, the processes using the most CPU or memory, load, uptime, swap, power (under-voltage),
   every disk, and a services summary.
