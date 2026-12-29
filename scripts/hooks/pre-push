@@ -1,5 +1,5 @@
 #!/bin/sh
-# Checks and tests each commit that is about to be pushed, in a clean copy: what lies uncommitted in the folder doesn't count.
+# Checks and tests the last commit of what is about to be pushed, in a clean copy: what lies uncommitted in the folder doesn't count.
 # Turned on once per clone: git config core.hooksPath scripts/hooks
 # `blood test` hangs when a C file doesn't compile, so it gets 5 minutes.
 set -eu
