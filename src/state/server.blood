@@ -153,10 +153,15 @@ pub fn web_links(out: str, ports: Vec<OpenPort>) -> Map<str, str> {
     links
 }
 
-/// Names what runs, so a change shows. One-shot jobs come and go, and are left out.
-fn Inventory.running_names(inv: Inventory) -> str {
+/// Names what runs, so a change shows. One-shot jobs come and go, and are left out: at work they are
+/// "activating". So is a service that starts again, which keeps its place if `before` names it.
+fn Inventory.running_names(inv: Inventory, before: str) -> str {
     let names: Vec<str> = []
-    for u in inv.units { if u.is_running() && u.is_long_running() { names.push(u.name.clone()) } }
+    for u in inv.units {
+        let starting = u.active == "activating" && u.sub != "auto-restart"
+        if starting && !"\n$before\n".contains("\n${u.name}\n") { continue }
+        if u.is_running() && u.is_long_running() { names.push(u.name.clone()) }
+    }
     for c in inv.containers { if c.is_running() { names.push("${c.name} ${c.ports}") } }
     std.text.join(names, "\n")
 }

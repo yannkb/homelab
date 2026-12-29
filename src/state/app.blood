@@ -344,7 +344,7 @@ pub fn State.on_inventory(mut s: State, i: u64, move res: Result<Inventory, str>
                 }
                 inv.units.sort_by { a, b => std.text.cmp(a.name, b.name) }
             }
-            let running = inv.running_names()
+            let running = inv.running_names(s.servers[i].links_for)
             if running != s.servers[i].links_for {
                 // A service that has just started may need a while to open its port.
                 let wait: u64 = if s.servers[i].links_for.is_empty() { 0 } else { 30 * SECOND }

@@ -166,8 +166,14 @@ test "web pages are looked for again only when services change" {
     s.on_inventory(0, .Ok(parse_inventory(one)))
     assert s.servers[0].links_due.is_some()
     s.servers[0].links_due = .None
-    s.on_inventory(0, .Ok(parse_inventory("${one}job.service loaded active exited J\n")))
-    assert s.servers[0].links_due.is_none()
+    for job in ["active exited", "activating start"] {
+        s.on_inventory(0, .Ok(parse_inventory("${one}job.service loaded $job J\n")))
+        assert s.servers[0].links_due.is_none()
+    }
+    for state in ["activating auto-restart", "activating start-pre", "active running"] {  // a service that keeps failing
+        s.on_inventory(0, .Ok(parse_inventory("@@units\na.service loaded $state A\n")))
+        assert s.servers[0].links_due.is_none()
+    }
     s.on_inventory(0, .Ok(parse_inventory("${one}b.service loaded active running B\n")))
     assert s.servers[0].links_due == .Some(s.now + 30 * SECOND)
 }
